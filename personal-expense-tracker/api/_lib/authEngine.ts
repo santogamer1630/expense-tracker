@@ -1,5 +1,13 @@
 import crypto from 'node:crypto';
+import { logSecurityEvent } from './securityLogger.js';
 import { isCloudStorageConfigured, kvDel, kvGet, kvIncrWithWindow, kvSet } from './storage.js';
+
+export class AuthConfigurationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'AuthConfigurationError';
+  }
+}
 
 export interface ServerUserRecord {
   id: string;
@@ -246,7 +254,10 @@ async function getSessionHmacSecret(): Promise<string> {
   if (envSecret && envSecret.length >= 32) {
     return envSecret;
   }
-  // Server-only persisted secret (never sent to or bundled in frontend)
+  if (process.env.VERCEL === '1') {
+    throw new AuthConfigurationError('Production session signing secret is missing or too short.');
+  }
+  // Local dev/preview fallback only — production requires AUTH_SESSION_SECRET env var
   const stored = await kvGet('pet_sys:session_hmac_secret');
   if (stored && stored.length >= 32) {
     return stored;
@@ -278,6 +289,38 @@ export function isHttpsRequest(url: string, headers: Headers | Record<string, st
       ? headers.get('x-forwarded-proto') || ''
       : String(headers['x-forwarded-proto'] || '');
   return proto.toLowerCase() === 'https' || process.env.VERCEL === '1';
+}
+
+export function enforceProductionHttps(request: Request): Response | null {
+  if (process.env.VERCEL !== '1') return null;
+
+  const host = (
+    (request.headers.get('x-forwarded-host') || '').split(',')[0].trim() ||
+    request.headers.get('host') ||
+    ''
+  ).toLowerCase();
+  if (host.startsWith('localhost') || host.startsWith('127.0.0.1')) {
+    return null;
+  }
+
+  const proto = (request.headers.get('x-forwarded-proto') || '').split(',')[0].trim().toLowerCase();
+  const isHttps = request.url.startsWith('https://') || proto === 'https';
+  if (!isHttps || proto === 'http') {
+    logSecurityEvent({
+      event: 'insecure_http_blocked',
+      severity: 'warn',
+      ip: getClientIp(request.headers),
+      method: request.method,
+      path: new URL(request.url, 'https://localhost').pathname,
+      status: 426,
+      reason: 'Plaintext HTTP request rejected in production; HTTPS required.',
+    });
+    return Response.json(
+      { error: 'HTTPS is required.' },
+      { status: 426, headers: { 'Cache-Control': 'no-store', Upgrade: 'TLS/1.2' } }
+    );
+  }
+  return null;
 }
 
 export function parseCookies(cookieHeader: string | null | undefined): Record<string, string> {

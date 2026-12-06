@@ -8,11 +8,42 @@ interface DiskEntry {
 
 const DATA_DIR = path.resolve(process.cwd(), 'data', '.kv');
 
+export class StorageConfigurationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'StorageConfigurationError';
+  }
+}
+
+export function isProductionDeployment(): boolean {
+  return process.env.VERCEL === '1';
+}
+
 function getRedisConfig(): { url: string; token: string } | null {
-  const url = process.env.UPSTASH_REDIS_REST_URL || process.env.KV_REST_API_URL || '';
-  const token = process.env.UPSTASH_REDIS_REST_TOKEN || process.env.KV_REST_API_TOKEN || '';
+  const url = (process.env.UPSTASH_REDIS_REST_URL || process.env.KV_REST_API_URL || '').trim();
+  const token = (process.env.UPSTASH_REDIS_REST_TOKEN || process.env.KV_REST_API_TOKEN || '').trim();
   if (!url || !token) return null;
+  if (isProductionDeployment() && !url.startsWith('https://')) {
+    console.error(
+      JSON.stringify({
+        ts: new Date().toISOString(),
+        category: 'security_audit',
+        severity: 'error',
+        event: 'insecure_db_transport_rejected',
+        reason: 'Database REST URL must use HTTPS TLS in production.',
+      })
+    );
+    return null;
+  }
   return { url: url.replace(/\/+$/, ''), token };
+}
+
+function requireCloudConfigInProd(): { url: string; token: string } | null {
+  const cfg = getRedisConfig();
+  if (!cfg && isProductionDeployment()) {
+    throw new StorageConfigurationError('Authenticated cloud database connection is required in production.');
+  }
+  return cfg;
 }
 
 export function isCloudStorageConfigured(): boolean {
@@ -43,17 +74,36 @@ function ensureDiskDir(): void {
 
 export async function kvGet(key: string): Promise<string | null> {
   assertSafeStorageKey(key);
-  const cfg = getRedisConfig();
+  const cfg = requireCloudConfigInProd();
   if (cfg) {
     try {
       const res = await fetch(`${cfg.url}/get/${encodeURIComponent(key)}`, {
         headers: { Authorization: `Bearer ${cfg.token}` },
         cache: 'no-store',
       });
-      if (!res.ok) return null;
+      if (!res.ok) {
+        console.error(
+          JSON.stringify({
+            ts: new Date().toISOString(),
+            category: 'security_audit',
+            severity: 'error',
+            event: 'db_read_error',
+            status: res.status,
+          })
+        );
+        return null;
+      }
       const data = (await res.json()) as { result?: string | null };
       return data.result ?? null;
     } catch {
+      console.error(
+        JSON.stringify({
+          ts: new Date().toISOString(),
+          category: 'security_audit',
+          severity: 'error',
+          event: 'db_read_network_error',
+        })
+      );
       return null;
     }
   }
@@ -76,7 +126,7 @@ export async function kvGet(key: string): Promise<string | null> {
 
 export async function kvSet(key: string, value: string, ttlSeconds?: number): Promise<boolean> {
   assertSafeStorageKey(key);
-  const cfg = getRedisConfig();
+  const cfg = requireCloudConfigInProd();
   if (cfg) {
     try {
       const cmd = ttlSeconds && ttlSeconds > 0
@@ -90,8 +140,27 @@ export async function kvSet(key: string, value: string, ttlSeconds?: number): Pr
         },
         body: JSON.stringify(cmd),
       });
+      if (!res.ok) {
+        console.error(
+          JSON.stringify({
+            ts: new Date().toISOString(),
+            category: 'security_audit',
+            severity: 'error',
+            event: 'db_write_error',
+            status: res.status,
+          })
+        );
+      }
       return res.ok;
     } catch {
+      console.error(
+        JSON.stringify({
+          ts: new Date().toISOString(),
+          category: 'security_audit',
+          severity: 'error',
+          event: 'db_write_network_error',
+        })
+      );
       return false;
     }
   }
@@ -111,7 +180,7 @@ export async function kvSet(key: string, value: string, ttlSeconds?: number): Pr
 
 export async function kvDel(key: string): Promise<void> {
   assertSafeStorageKey(key);
-  const cfg = getRedisConfig();
+  const cfg = requireCloudConfigInProd();
   if (cfg) {
     try {
       await fetch(cfg.url, {
@@ -137,7 +206,8 @@ export async function kvDel(key: string): Promise<void> {
 }
 
 export async function kvIncrWithWindow(key: string, windowSeconds: number): Promise<{ count: number; ttlRemaining: number }> {
-  const cfg = getRedisConfig();
+  assertSafeStorageKey(key);
+  const cfg = requireCloudConfigInProd();
   if (cfg) {
     try {
       const res = await fetch(`${cfg.url}/pipeline`, {

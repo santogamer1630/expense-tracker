@@ -1,11 +1,19 @@
 import {
   authenticateRequest,
   detectForeignObjectReference,
+  enforceProductionHttps,
+  getClientIp,
   isAllowedJsonContentType,
   isHttpsRequest,
   isSameOriginPost,
   isValidUserId,
 } from './_lib/authEngine.js';
+import {
+  buildSafeApiErrorResponse,
+  logSecurityEvent,
+  recordSuspiciousActivity,
+  trackTrafficAndDetectAnomalies,
+} from './_lib/securityLogger.js';
 import { isCloudStorageConfigured, kvDel, kvGet, kvSet } from './_lib/storage.js';
 
 const MAX_LEDGER_BODY_BYTES = 5 * 1024 * 1024;
@@ -82,161 +90,342 @@ function buildHeaders(refreshedCookie?: string): Record<string, string> {
 }
 
 export async function GET(request: Request): Promise<Response> {
+  const httpsViolation = enforceProductionHttps(request);
+  if (httpsViolation) return httpsViolation;
+
+  const ip = getClientIp(request.headers);
   const secure = isHttpsRequest(request.url, request.headers);
-  const auth = await authenticateRequest(request.headers.get('cookie'), secure);
-  if (!auth || !isValidUserId(auth.user.id)) {
-    return Response.json(
-      { error: 'Unauthorized: active verified session required.' },
-      { status: 401, headers: { 'Cache-Control': 'no-store' } }
-    );
-  }
-
-  const headers = buildHeaders(auth.refreshedCookie);
-  const idorError = detectForeignObjectReference(request, null, auth.user.id);
-  if (idorError) {
-    return Response.json({ error: idorError }, { status: 403, headers });
-  }
-
-  const ledger = await loadVerifiedOwnedLedger(auth.user.id);
-  if (ledger.forbidden) {
-    return Response.json(
-      { error: 'Forbidden: you do not own this ledger resource.' },
-      { status: 403, headers }
-    );
-  }
-
-  return Response.json(
-    {
-      cloudConfigured: isCloudStorageConfigured(),
-      mode: isCloudStorageConfigured() ? 'cloud' : 'disk',
-      state: ledger.state,
-    },
-    { status: 200, headers }
-  );
-}
-
-export async function POST(request: Request): Promise<Response> {
-  if (!isSameOriginPost(request)) {
-    return Response.json({ error: 'Cross-origin request blocked.' }, { status: 403 });
-  }
-
-  const secure = isHttpsRequest(request.url, request.headers);
-  const auth = await authenticateRequest(request.headers.get('cookie'), secure);
-  if (!auth || !isValidUserId(auth.user.id)) {
-    return Response.json(
-      { ok: false, error: 'Unauthorized: active verified session required.' },
-      { status: 401, headers: { 'Cache-Control': 'no-store' } }
-    );
-  }
-
-  const headers = buildHeaders(auth.refreshedCookie);
   try {
-    const bodyText = await request.text();
-    if (bodyText.length > MAX_LEDGER_BODY_BYTES) {
-      return Response.json({ ok: false, error: 'Payload exceeds 5 MB limit.' }, { status: 413, headers });
-    }
-    if (!isAllowedJsonContentType(request, bodyText.length > 0)) {
+    const traffic = await trackTrafficAndDetectAnomalies(ip, '/api/finance-state', 'GET');
+    if (traffic.blocked) {
       return Response.json(
-        { ok: false, error: 'Unsupported Content-Type. Expected application/json.' },
-        { status: 415, headers }
+        { error: 'Too many requests. Please slow down.' },
+        { status: 429, headers: { 'Cache-Control': 'no-store', 'Retry-After': String(traffic.retryAfter || 60) } }
       );
     }
 
-    const parsedUnknown: unknown = JSON.parse(bodyText);
-    if (!parsedUnknown || typeof parsedUnknown !== 'object' || Array.isArray(parsedUnknown)) {
-      return Response.json({ ok: false, error: 'Invalid ledger JSON object.' }, { status: 400, headers });
+    const auth = await authenticateRequest(request.headers.get('cookie'), secure);
+    if (!auth || !isValidUserId(auth.user.id)) {
+      await recordSuspiciousActivity({
+        ip,
+        path: '/api/finance-state',
+        method: 'GET',
+        event: 'unauthorized_ledger_read',
+        status: 401,
+      });
+      return Response.json(
+        { error: 'Unauthorized: active verified session required.' },
+        { status: 401, headers: { 'Cache-Control': 'no-store' } }
+      );
     }
 
-    const parsedObj = parsedUnknown as Record<string, unknown>;
-    const idorError = detectForeignObjectReference(request, parsedObj, auth.user.id);
+    const headers = buildHeaders(auth.refreshedCookie);
+    const idorError = detectForeignObjectReference(request, null, auth.user.id);
     if (idorError) {
+      await recordSuspiciousActivity({
+        ip,
+        path: '/api/finance-state',
+        method: 'GET',
+        event: 'idor_attempt_blocked',
+        status: 403,
+        userId: auth.user.id,
+        reason: idorError,
+      });
+      return Response.json({ error: idorError }, { status: 403, headers });
+    }
+
+    const ledger = await loadVerifiedOwnedLedger(auth.user.id);
+    if (ledger.forbidden) {
+      await recordSuspiciousActivity({
+        ip,
+        path: '/api/finance-state',
+        method: 'GET',
+        event: 'ledger_ownership_mismatch',
+        status: 403,
+        userId: auth.user.id,
+      });
+      return Response.json(
+        { error: 'Forbidden: you do not own this ledger resource.' },
+        { status: 403, headers }
+      );
+    }
+
+    return Response.json(
+      {
+        cloudConfigured: isCloudStorageConfigured(),
+        mode: isCloudStorageConfigured() ? 'cloud' : 'disk',
+        state: ledger.state,
+      },
+      { status: 200, headers }
+    );
+  } catch (error) {
+    return buildSafeApiErrorResponse({ path: '/api/finance-state', method: 'GET', ip, error });
+  }
+}
+
+export async function POST(request: Request): Promise<Response> {
+  const httpsViolation = enforceProductionHttps(request);
+  if (httpsViolation) return httpsViolation;
+
+  const ip = getClientIp(request.headers);
+  const secure = isHttpsRequest(request.url, request.headers);
+  try {
+    const traffic = await trackTrafficAndDetectAnomalies(ip, '/api/finance-state', 'POST');
+    if (traffic.blocked) {
+      return Response.json(
+        { ok: false, error: 'Too many requests. Please slow down.' },
+        { status: 429, headers: { 'Cache-Control': 'no-store', 'Retry-After': String(traffic.retryAfter || 60) } }
+      );
+    }
+
+    if (!isSameOriginPost(request)) {
+      await recordSuspiciousActivity({
+        ip,
+        path: '/api/finance-state',
+        method: 'POST',
+        event: 'csrf_origin_blocked',
+        status: 403,
+      });
+      return Response.json({ error: 'Cross-origin request blocked.' }, { status: 403 });
+    }
+
+    const auth = await authenticateRequest(request.headers.get('cookie'), secure);
+    if (!auth || !isValidUserId(auth.user.id)) {
+      await recordSuspiciousActivity({
+        ip,
+        path: '/api/finance-state',
+        method: 'POST',
+        event: 'unauthorized_ledger_write',
+        status: 401,
+      });
+      return Response.json(
+        { ok: false, error: 'Unauthorized: active verified session required.' },
+        { status: 401, headers: { 'Cache-Control': 'no-store' } }
+      );
+    }
+
+    const headers = buildHeaders(auth.refreshedCookie);
+    try {
+      const bodyText = await request.text();
+      if (bodyText.length > MAX_LEDGER_BODY_BYTES) {
+        await recordSuspiciousActivity({
+          ip,
+          path: '/api/finance-state',
+          method: 'POST',
+          event: 'payload_too_large',
+          status: 413,
+          userId: auth.user.id,
+        });
+        return Response.json({ ok: false, error: 'Payload exceeds 5 MB limit.' }, { status: 413, headers });
+      }
+      if (!isAllowedJsonContentType(request, bodyText.length > 0)) {
+        await recordSuspiciousActivity({
+          ip,
+          path: '/api/finance-state',
+          method: 'POST',
+          event: 'unsupported_media_type',
+          status: 415,
+          userId: auth.user.id,
+        });
+        return Response.json(
+          { ok: false, error: 'Unsupported Content-Type. Expected application/json.' },
+          { status: 415, headers }
+        );
+      }
+
+      const parsedUnknown: unknown = JSON.parse(bodyText);
+      if (!parsedUnknown || typeof parsedUnknown !== 'object' || Array.isArray(parsedUnknown)) {
+        return Response.json({ ok: false, error: 'Invalid ledger JSON object.' }, { status: 400, headers });
+      }
+
+      const parsedObj = parsedUnknown as Record<string, unknown>;
+      const idorError = detectForeignObjectReference(request, parsedObj, auth.user.id);
+      if (idorError) {
+        await recordSuspiciousActivity({
+          ip,
+          path: '/api/finance-state',
+          method: 'POST',
+          event: 'idor_attempt_blocked',
+          status: 403,
+          userId: auth.user.id,
+          reason: idorError,
+        });
+        return Response.json({ ok: false, error: idorError }, { status: 403, headers });
+      }
+
+      const existing = await loadVerifiedOwnedLedger(auth.user.id);
+      if (existing.forbidden) {
+        await recordSuspiciousActivity({
+          ip,
+          path: '/api/finance-state',
+          method: 'POST',
+          event: 'ledger_ownership_mismatch',
+          status: 403,
+          userId: auth.user.id,
+        });
+        return Response.json(
+          { ok: false, error: 'Forbidden: ledger ownership check failed.' },
+          { status: 403, headers }
+        );
+      }
+
+      const envelope: OwnedLedgerEnvelope = {
+        __petOwnedLedger: true,
+        ownerUserId: auth.user.id,
+        updatedAt: new Date().toISOString(),
+        state: parsedObj,
+      };
+
+      const ok = await kvSet(getLedgerKey(auth.user.id), JSON.stringify(envelope));
+      if (!ok) {
+        logSecurityEvent({
+          event: 'ledger_storage_write_failed',
+          severity: 'error',
+          ip,
+          method: 'POST',
+          path: '/api/finance-state',
+          status: 502,
+          userId: auth.user.id,
+        });
+        return Response.json({ ok: false, error: 'Storage write failed.' }, { status: 502, headers });
+      }
+
+      return Response.json(
+        {
+          ok: true,
+          cloudConfigured: isCloudStorageConfigured(),
+          mode: isCloudStorageConfigured() ? 'cloud' : 'disk',
+          savedAt: envelope.updatedAt,
+        },
+        { status: 200, headers }
+      );
+    } catch (parseErr) {
+      if (parseErr instanceof Error && parseErr.name === 'StorageConfigurationError') {
+        throw parseErr;
+      }
+      await recordSuspiciousActivity({
+        ip,
+        path: '/api/finance-state',
+        method: 'POST',
+        event: 'malformed_json_body',
+        status: 400,
+        userId: auth.user.id,
+      });
+      return Response.json({ ok: false, error: 'Invalid JSON payload.' }, { status: 400, headers });
+    }
+  } catch (error) {
+    return buildSafeApiErrorResponse({ path: '/api/finance-state', method: 'POST', ip, error });
+  }
+}
+
+export async function DELETE(request: Request): Promise<Response> {
+  const httpsViolation = enforceProductionHttps(request);
+  if (httpsViolation) return httpsViolation;
+
+  const ip = getClientIp(request.headers);
+  const secure = isHttpsRequest(request.url, request.headers);
+  try {
+    const traffic = await trackTrafficAndDetectAnomalies(ip, '/api/finance-state', 'DELETE');
+    if (traffic.blocked) {
+      return Response.json(
+        { ok: false, error: 'Too many requests. Please slow down.' },
+        { status: 429, headers: { 'Cache-Control': 'no-store', 'Retry-After': String(traffic.retryAfter || 60) } }
+      );
+    }
+
+    if (!isSameOriginPost(request)) {
+      await recordSuspiciousActivity({
+        ip,
+        path: '/api/finance-state',
+        method: 'DELETE',
+        event: 'csrf_origin_blocked',
+        status: 403,
+      });
+      return Response.json({ error: 'Cross-origin request blocked.' }, { status: 403 });
+    }
+
+    const auth = await authenticateRequest(request.headers.get('cookie'), secure);
+    if (!auth || !isValidUserId(auth.user.id)) {
+      await recordSuspiciousActivity({
+        ip,
+        path: '/api/finance-state',
+        method: 'DELETE',
+        event: 'unauthorized_ledger_delete',
+        status: 401,
+      });
+      return Response.json(
+        { ok: false, error: 'Unauthorized: active verified session required.' },
+        { status: 401, headers: { 'Cache-Control': 'no-store' } }
+      );
+    }
+
+    const headers = buildHeaders(auth.refreshedCookie);
+    let bodyObj: Record<string, unknown> | null = null;
+    try {
+      const raw = await request.text();
+      if (raw) {
+        if (!isAllowedJsonContentType(request, true)) {
+          return Response.json(
+            { ok: false, error: 'Unsupported Content-Type. Expected application/json.' },
+            { status: 415, headers }
+          );
+        }
+        const parsed: unknown = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          bodyObj = parsed as Record<string, unknown>;
+        }
+      }
+    } catch {
+      return Response.json({ ok: false, error: 'Invalid JSON payload.' }, { status: 400, headers });
+    }
+
+    const idorError = detectForeignObjectReference(request, bodyObj, auth.user.id);
+    if (idorError) {
+      await recordSuspiciousActivity({
+        ip,
+        path: '/api/finance-state',
+        method: 'DELETE',
+        event: 'idor_attempt_blocked',
+        status: 403,
+        userId: auth.user.id,
+        reason: idorError,
+      });
       return Response.json({ ok: false, error: idorError }, { status: 403, headers });
     }
 
     const existing = await loadVerifiedOwnedLedger(auth.user.id);
     if (existing.forbidden) {
+      await recordSuspiciousActivity({
+        ip,
+        path: '/api/finance-state',
+        method: 'DELETE',
+        event: 'ledger_ownership_mismatch',
+        status: 403,
+        userId: auth.user.id,
+      });
       return Response.json(
         { ok: false, error: 'Forbidden: ledger ownership check failed.' },
         { status: 403, headers }
       );
     }
 
-    const envelope: OwnedLedgerEnvelope = {
-      __petOwnedLedger: true,
-      ownerUserId: auth.user.id,
-      updatedAt: new Date().toISOString(),
-      state: parsedObj,
-    };
-
-    const ok = await kvSet(getLedgerKey(auth.user.id), JSON.stringify(envelope));
-    if (!ok) {
-      return Response.json({ ok: false, error: 'Storage write failed.' }, { status: 502, headers });
+    if (existing.exists) {
+      await kvDel(getLedgerKey(auth.user.id));
     }
 
-    return Response.json(
-      {
-        ok: true,
-        cloudConfigured: isCloudStorageConfigured(),
-        mode: isCloudStorageConfigured() ? 'cloud' : 'disk',
-        savedAt: envelope.updatedAt,
-      },
-      { status: 200, headers }
-    );
-  } catch {
-    return Response.json({ ok: false, error: 'Invalid JSON payload.' }, { status: 400, headers });
-  }
-}
+    logSecurityEvent({
+      event: 'ledger_deleted',
+      severity: 'info',
+      ip,
+      method: 'DELETE',
+      path: '/api/finance-state',
+      status: 200,
+      userId: auth.user.id,
+      details: { deleted: existing.exists },
+    });
 
-export async function DELETE(request: Request): Promise<Response> {
-  if (!isSameOriginPost(request)) {
-    return Response.json({ error: 'Cross-origin request blocked.' }, { status: 403 });
+    return Response.json({ ok: true, deleted: existing.exists }, { status: 200, headers });
+  } catch (error) {
+    return buildSafeApiErrorResponse({ path: '/api/finance-state', method: 'DELETE', ip, error });
   }
-
-  const secure = isHttpsRequest(request.url, request.headers);
-  const auth = await authenticateRequest(request.headers.get('cookie'), secure);
-  if (!auth || !isValidUserId(auth.user.id)) {
-    return Response.json(
-      { ok: false, error: 'Unauthorized: active verified session required.' },
-      { status: 401, headers: { 'Cache-Control': 'no-store' } }
-    );
-  }
-
-  const headers = buildHeaders(auth.refreshedCookie);
-  let bodyObj: Record<string, unknown> | null = null;
-  try {
-    const raw = await request.text();
-    if (raw) {
-      if (!isAllowedJsonContentType(request, true)) {
-        return Response.json(
-          { ok: false, error: 'Unsupported Content-Type. Expected application/json.' },
-          { status: 415, headers }
-        );
-      }
-      const parsed: unknown = JSON.parse(raw);
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        bodyObj = parsed as Record<string, unknown>;
-      }
-    }
-  } catch {
-    return Response.json({ ok: false, error: 'Invalid JSON payload.' }, { status: 400, headers });
-  }
-
-  const idorError = detectForeignObjectReference(request, bodyObj, auth.user.id);
-  if (idorError) {
-    return Response.json({ ok: false, error: idorError }, { status: 403, headers });
-  }
-
-  const existing = await loadVerifiedOwnedLedger(auth.user.id);
-  if (existing.forbidden) {
-    return Response.json(
-      { ok: false, error: 'Forbidden: ledger ownership check failed.' },
-      { status: 403, headers }
-    );
-  }
-
-  if (existing.exists) {
-    await kvDel(getLedgerKey(auth.user.id));
-  }
-
-  return Response.json({ ok: true, deleted: existing.exists }, { status: 200, headers });
 }

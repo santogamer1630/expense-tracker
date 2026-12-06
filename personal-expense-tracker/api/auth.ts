@@ -11,6 +11,7 @@ import {
   createPasswordResetToken,
   createSession,
   detectForeignObjectReference,
+  enforceProductionHttps,
   escapeHtml,
   getAuthEnvironmentStatus,
   getClientIp,
@@ -32,6 +33,12 @@ import {
   verifyPassword,
   type ServerUserRecord,
 } from './_lib/authEngine.js';
+import {
+  buildSafeApiErrorResponse,
+  logSecurityEvent,
+  recordSuspiciousActivity,
+  trackTrafficAndDetectAnomalies,
+} from './_lib/securityLogger.js';
 
 const MAX_AUTH_BODY_BYTES = 16 * 1024;
 const PRIVILEGED_BODY_FIELDS = ['emailVerified', 'sessionVersion', 'passwordHash', 'verificationNonce', 'resetNonce', 'role'] as const;
@@ -42,7 +49,13 @@ function hasPrivilegedBodyFields(body: Record<string, unknown>): boolean {
 
 function getAppOrigin(request: Request): string {
   const explicit = process.env.APP_BASE_URL?.trim();
-  if (explicit) return explicit.replace(/\/+$/, '');
+  if (explicit) {
+    const clean = explicit.replace(/\/+$/, '');
+    if (process.env.VERCEL === '1' && clean.startsWith('http://') && !clean.includes('localhost')) {
+      return `https://${clean.slice('http://'.length)}`;
+    }
+    return clean;
+  }
   const origin = request.headers.get('origin');
   if (origin) return origin.replace(/\/+$/, '');
   const host =
@@ -72,54 +85,134 @@ function getAction(request: Request): string {
 }
 
 export async function GET(request: Request): Promise<Response> {
+  const httpsViolation = enforceProductionHttps(request);
+  if (httpsViolation) return httpsViolation;
+
   const action = getAction(request);
+  const ip = getClientIp(request.headers);
   const secure = isHttpsRequest(request.url, request.headers);
 
-  if (action === 'me' || !action) {
-    const auth = await authenticateRequest(request.headers.get('cookie'), secure);
-    const idorError = detectForeignObjectReference(request, null, auth?.user.id);
-    if (idorError) {
-      return jsonResponse({ error: idorError }, 403);
+  try {
+    const traffic = await trackTrafficAndDetectAnomalies(ip, '/api/auth', 'GET');
+    if (traffic.blocked) {
+      return jsonResponse(
+        { error: 'Too many requests. Please slow down.' },
+        429,
+        { 'Retry-After': String(traffic.retryAfter || 60) }
+      );
     }
-    const env = getAuthEnvironmentStatus();
-    if (!auth) {
-      return jsonResponse({ authenticated: false, user: null, env }, 200);
-    }
-    const headers: Record<string, string> = {};
-    if (auth.refreshedCookie) {
-      headers['Set-Cookie'] = auth.refreshedCookie;
-    }
-    return jsonResponse(
-      {
-        authenticated: true,
-        user: sanitizeUser(auth.user, auth.session.expiresAt),
-        env,
-      },
-      200,
-      headers
-    );
-  }
 
-  return jsonResponse({ error: 'Unsupported GET action' }, 400);
+    if (action === 'me' || !action) {
+      const auth = await authenticateRequest(request.headers.get('cookie'), secure);
+      const idorError = detectForeignObjectReference(request, null, auth?.user.id);
+      if (idorError) {
+        await recordSuspiciousActivity({
+          ip,
+          path: '/api/auth',
+          method: 'GET',
+          action: action || 'me',
+          event: 'idor_attempt_blocked',
+          status: 403,
+          userId: auth?.user.id,
+          reason: idorError,
+        });
+        return jsonResponse({ error: idorError }, 403);
+      }
+      const env = getAuthEnvironmentStatus();
+      if (!auth) {
+        return jsonResponse({ authenticated: false, user: null, env }, 200);
+      }
+      const headers: Record<string, string> = {};
+      if (auth.refreshedCookie) {
+        headers['Set-Cookie'] = auth.refreshedCookie;
+      }
+      return jsonResponse(
+        {
+          authenticated: true,
+          user: sanitizeUser(auth.user, auth.session.expiresAt),
+          env,
+        },
+        200,
+        headers
+      );
+    }
+
+    return jsonResponse({ error: 'Unsupported GET action' }, 400);
+  } catch (error) {
+    return buildSafeApiErrorResponse({ path: '/api/auth', method: 'GET', ip, action, error });
+  }
 }
 
 export async function POST(request: Request): Promise<Response> {
-  if (!isSameOriginPost(request)) {
-    return jsonResponse({ error: 'Cross-origin request blocked.' }, 403);
-  }
+  const httpsViolation = enforceProductionHttps(request);
+  if (httpsViolation) return httpsViolation;
 
   const action = getAction(request);
   const ip = getClientIp(request.headers);
   const secure = isHttpsRequest(request.url, request.headers);
   const appOrigin = getAppOrigin(request);
 
+  try {
+    const traffic = await trackTrafficAndDetectAnomalies(ip, '/api/auth', 'POST');
+    if (traffic.blocked) {
+      return jsonResponse(
+        { error: 'Too many requests. Please slow down.' },
+        429,
+        { 'Retry-After': String(traffic.retryAfter || 60) }
+      );
+    }
+
+    if (!isSameOriginPost(request)) {
+      await recordSuspiciousActivity({
+        ip,
+        path: '/api/auth',
+        method: 'POST',
+        action,
+        event: 'csrf_origin_blocked',
+        status: 403,
+        reason: 'Cross-origin POST rejected.',
+      });
+      return jsonResponse({ error: 'Cross-origin request blocked.' }, 403);
+    }
+
+    return await handleAuthPost({ request, action, ip, secure, appOrigin });
+  } catch (error) {
+    return buildSafeApiErrorResponse({ path: '/api/auth', method: 'POST', ip, action, error });
+  }
+}
+
+async function handleAuthPost(ctx: {
+  request: Request;
+  action: string;
+  ip: string;
+  secure: boolean;
+  appOrigin: string;
+}): Promise<Response> {
+  const { request, action, ip, secure, appOrigin } = ctx;
+
   let body: Record<string, unknown> = {};
   try {
     const raw = await request.text();
     if (raw.length > MAX_AUTH_BODY_BYTES) {
+      await recordSuspiciousActivity({
+        ip,
+        path: '/api/auth',
+        method: 'POST',
+        action,
+        event: 'payload_too_large',
+        status: 413,
+      });
       return jsonResponse({ error: 'Request payload too large.' }, 413);
     }
     if (raw.length > 0 && !isAllowedJsonContentType(request, true)) {
+      await recordSuspiciousActivity({
+        ip,
+        path: '/api/auth',
+        method: 'POST',
+        action,
+        event: 'unsupported_media_type',
+        status: 415,
+      });
       return jsonResponse({ error: 'Unsupported Content-Type. Expected application/json.' }, 415);
     }
     if (raw) {
@@ -130,10 +223,27 @@ export async function POST(request: Request): Promise<Response> {
       body = parsed as Record<string, unknown>;
     }
   } catch {
+    await recordSuspiciousActivity({
+      ip,
+      path: '/api/auth',
+      method: 'POST',
+      action,
+      event: 'malformed_json_body',
+      status: 400,
+    });
     return jsonResponse({ error: 'Invalid JSON request body.' }, 400);
   }
 
   if (hasPrivilegedBodyFields(body)) {
+    await recordSuspiciousActivity({
+      ip,
+      path: '/api/auth',
+      method: 'POST',
+      action,
+      event: 'mass_assignment_blocked',
+      status: 403,
+      reason: 'Protected account fields supplied by client.',
+    });
     return jsonResponse({ error: 'Forbidden: protected account fields cannot be set by client.' }, 403);
   }
 
@@ -141,6 +251,15 @@ export async function POST(request: Request): Promise<Response> {
   if (!isAuthSessionAction) {
     const unauthIdorError = detectForeignObjectReference(request, body, undefined);
     if (unauthIdorError) {
+      await recordSuspiciousActivity({
+        ip,
+        path: '/api/auth',
+        method: 'POST',
+        action,
+        event: 'idor_attempt_blocked',
+        status: 403,
+        reason: unauthIdorError,
+      });
       return jsonResponse({ error: unauthIdorError }, 403);
     }
   }
@@ -148,6 +267,14 @@ export async function POST(request: Request): Promise<Response> {
   if (action === 'register') {
     const retryAfter = await checkIpRateLimit(ip, 'register_ip', 5);
     if (retryAfter) {
+      await recordSuspiciousActivity({
+        ip,
+        path: '/api/auth',
+        method: 'POST',
+        action,
+        event: 'register_rate_limited',
+        status: 429,
+      });
       return jsonResponse(
         { error: `Too many signup attempts. Try again in ${retryAfter}s.` },
         429,
@@ -234,6 +361,18 @@ export async function POST(request: Request): Promise<Response> {
       );
     }
 
+    logSecurityEvent({
+      event: 'register_account_created',
+      severity: 'info',
+      ip,
+      method: 'POST',
+      path: '/api/auth',
+      action: 'register',
+      status: 200,
+      userId: user.id,
+      email: user.email,
+    });
+
     return jsonResponse({
       ok: true,
       requiresVerification: true,
@@ -245,9 +384,28 @@ export async function POST(request: Request): Promise<Response> {
     const token = String(body.token || '').trim();
     const user = await consumeEmailVerificationToken(token);
     if (!user) {
+      await recordSuspiciousActivity({
+        ip,
+        path: '/api/auth',
+        method: 'POST',
+        action: 'verify-email',
+        event: 'verify_email_failed',
+        status: 400,
+      });
       return jsonResponse({ error: 'Verification link is invalid or has expired.' }, 400);
     }
     const { setCookie, expiresAt } = await createSession(user, secure);
+    logSecurityEvent({
+      event: 'verify_email_success',
+      severity: 'info',
+      ip,
+      method: 'POST',
+      path: '/api/auth',
+      action: 'verify-email',
+      status: 200,
+      userId: user.id,
+      email: user.email,
+    });
     return jsonResponse(
       { ok: true, user: sanitizeUser(user, expiresAt), message: 'Email verified and signed in!' },
       200,
@@ -299,6 +457,15 @@ export async function POST(request: Request): Promise<Response> {
 
     const retryAfter = await checkLoginRateLimit(ip, email);
     if (retryAfter) {
+      await recordSuspiciousActivity({
+        ip,
+        path: '/api/auth',
+        method: 'POST',
+        action: 'login',
+        event: 'login_rate_limited',
+        status: 429,
+        email,
+      });
       return jsonResponse(
         { error: `Too many failed login attempts. Try again in ${retryAfter} seconds.` },
         429,
@@ -310,8 +477,20 @@ export async function POST(request: Request): Promise<Response> {
       return jsonResponse({ error: 'Valid email and password are required.' }, 400);
     }
 
-    const respondInvalidLogin = async () => {
+    const respondInvalidLogin = async (reason: string, userId?: string) => {
       const { remaining, retryAfter: lockoutAfter } = await recordLoginFailure(ip, email);
+      const status = remaining > 0 ? 401 : 429;
+      await recordSuspiciousActivity({
+        ip,
+        path: '/api/auth',
+        method: 'POST',
+        action: 'login',
+        event: remaining > 0 ? 'login_failed' : 'login_account_locked',
+        status,
+        userId,
+        email,
+        reason,
+      });
       if (remaining > 0) {
         return jsonResponse(
           { error: `Invalid email or password. ${remaining} attempt(s) remaining before lockout.` },
@@ -328,15 +507,26 @@ export async function POST(request: Request): Promise<Response> {
     const user = await getUserByEmail(email);
     if (!user) {
       getDummyVerifyDelay(password);
-      return respondInvalidLogin();
+      return respondInvalidLogin('unknown_email');
     }
 
     const valid = verifyPassword(password, user.passwordHash);
     if (!valid) {
-      return respondInvalidLogin();
+      return respondInvalidLogin('invalid_password', user.id);
     }
 
     if (!user.emailVerified) {
+      logSecurityEvent({
+        event: 'login_blocked_unverified',
+        severity: 'warn',
+        ip,
+        method: 'POST',
+        path: '/api/auth',
+        action: 'login',
+        status: 403,
+        userId: user.id,
+        email: user.email,
+      });
       return jsonResponse(
         {
           error: 'Please verify your email address before signing in.',
@@ -348,6 +538,17 @@ export async function POST(request: Request): Promise<Response> {
 
     await clearLoginFailures(ip, email);
     const { setCookie, expiresAt } = await createSession(user, secure);
+    logSecurityEvent({
+      event: 'login_success',
+      severity: 'info',
+      ip,
+      method: 'POST',
+      path: '/api/auth',
+      action: 'login',
+      status: 200,
+      userId: user.id,
+      email: user.email,
+    });
     return jsonResponse(
       { ok: true, user: sanitizeUser(user, expiresAt) },
       200,
@@ -398,6 +599,14 @@ export async function POST(request: Request): Promise<Response> {
   if (action === 'reset-password') {
     const retryAfter = await checkIpRateLimit(ip, 'reset_ip', 10);
     if (retryAfter) {
+      await recordSuspiciousActivity({
+        ip,
+        path: '/api/auth',
+        method: 'POST',
+        action: 'reset-password',
+        event: 'reset_rate_limited',
+        status: 429,
+      });
       return jsonResponse(
         { error: `Too many attempts. Try again in ${retryAfter}s.` },
         429,
@@ -409,10 +618,28 @@ export async function POST(request: Request): Promise<Response> {
     const newPassword = String(body.newPassword || '');
     const result = await consumePasswordResetToken(token, newPassword);
     if (!result.ok) {
+      await recordSuspiciousActivity({
+        ip,
+        path: '/api/auth',
+        method: 'POST',
+        action: 'reset-password',
+        event: 'reset_password_failed',
+        status: 400,
+        reason: result.error,
+      });
       return jsonResponse({ error: result.error || 'Password reset failed.' }, 400);
     }
 
     const clearedCookie = await revokeSessionFromCookie(request.headers.get('cookie'), secure);
+    logSecurityEvent({
+      event: 'reset_password_success',
+      severity: 'info',
+      ip,
+      method: 'POST',
+      path: '/api/auth',
+      action: 'reset-password',
+      status: 200,
+    });
     return jsonResponse(
       { ok: true, message: 'Password updated and all prior sessions revoked. Please sign in.' },
       200,
@@ -422,10 +649,32 @@ export async function POST(request: Request): Promise<Response> {
 
   if (action === 'change-password') {
     const auth = await authenticateRequest(request.headers.get('cookie'), secure);
-    if (!auth) return jsonResponse({ error: 'Authentication required.' }, 401);
+    if (!auth) {
+      await recordSuspiciousActivity({
+        ip,
+        path: '/api/auth',
+        method: 'POST',
+        action: 'change-password',
+        event: 'unauthorized_auth_action',
+        status: 401,
+      });
+      return jsonResponse({ error: 'Authentication required.' }, 401);
+    }
 
     const idorError = detectForeignObjectReference(request, body, auth.user.id);
-    if (idorError) return jsonResponse({ error: idorError }, 403);
+    if (idorError) {
+      await recordSuspiciousActivity({
+        ip,
+        path: '/api/auth',
+        method: 'POST',
+        action: 'change-password',
+        event: 'idor_attempt_blocked',
+        status: 403,
+        userId: auth.user.id,
+        reason: idorError,
+      });
+      return jsonResponse({ error: idorError }, 403);
+    }
 
     const retryAfter = await checkScopedRateLimit(`change_pw:${auth.user.id}`, 8);
     if (retryAfter) {
@@ -439,6 +688,15 @@ export async function POST(request: Request): Promise<Response> {
     const currentPassword = String(body.currentPassword || '');
     const newPassword = String(body.newPassword || '');
     if (!currentPassword || currentPassword.length > 128 || !verifyPassword(currentPassword, auth.user.passwordHash)) {
+      await recordSuspiciousActivity({
+        ip,
+        path: '/api/auth',
+        method: 'POST',
+        action: 'change-password',
+        event: 'change_password_failed',
+        status: 401,
+        userId: auth.user.id,
+      });
       return jsonResponse({ error: 'Current password is incorrect.' }, 401);
     }
 
@@ -452,6 +710,16 @@ export async function POST(request: Request): Promise<Response> {
     await saveUser(auth.user);
 
     const { setCookie, expiresAt } = await createSession(auth.user, secure);
+    logSecurityEvent({
+      event: 'change_password_success',
+      severity: 'info',
+      ip,
+      method: 'POST',
+      path: '/api/auth',
+      action: 'change-password',
+      status: 200,
+      userId: auth.user.id,
+    });
     return jsonResponse(
       { ok: true, user: sanitizeUser(auth.user, expiresAt), message: 'Password changed and other sessions revoked.' },
       200,
@@ -462,23 +730,77 @@ export async function POST(request: Request): Promise<Response> {
   if (action === 'logout') {
     const auth = await authenticateRequest(request.headers.get('cookie'), secure);
     const idorError = detectForeignObjectReference(request, body, auth?.user.id);
-    if (idorError) return jsonResponse({ error: idorError }, 403);
+    if (idorError) {
+      await recordSuspiciousActivity({
+        ip,
+        path: '/api/auth',
+        method: 'POST',
+        action: 'logout',
+        event: 'idor_attempt_blocked',
+        status: 403,
+        userId: auth?.user.id,
+        reason: idorError,
+      });
+      return jsonResponse({ error: idorError }, 403);
+    }
 
     const clearedCookie = await revokeSessionFromCookie(request.headers.get('cookie'), secure, auth?.user.id);
+    logSecurityEvent({
+      event: 'logout',
+      severity: 'info',
+      ip,
+      method: 'POST',
+      path: '/api/auth',
+      action: 'logout',
+      status: 200,
+      userId: auth?.user.id,
+    });
     return jsonResponse({ ok: true }, 200, { 'Set-Cookie': clearedCookie });
   }
 
   if (action === 'logout-all') {
     const auth = await authenticateRequest(request.headers.get('cookie'), secure);
-    if (!auth) return jsonResponse({ error: 'Authentication required.' }, 401);
+    if (!auth) {
+      await recordSuspiciousActivity({
+        ip,
+        path: '/api/auth',
+        method: 'POST',
+        action: 'logout-all',
+        event: 'unauthorized_auth_action',
+        status: 401,
+      });
+      return jsonResponse({ error: 'Authentication required.' }, 401);
+    }
 
     const idorError = detectForeignObjectReference(request, body, auth.user.id);
-    if (idorError) return jsonResponse({ error: idorError }, 403);
+    if (idorError) {
+      await recordSuspiciousActivity({
+        ip,
+        path: '/api/auth',
+        method: 'POST',
+        action: 'logout-all',
+        event: 'idor_attempt_blocked',
+        status: 403,
+        userId: auth.user.id,
+        reason: idorError,
+      });
+      return jsonResponse({ error: idorError }, 403);
+    }
 
     auth.user.sessionVersion += 1;
     auth.user.updatedAt = new Date().toISOString();
     await saveUser(auth.user);
     const clearedCookie = await revokeSessionFromCookie(request.headers.get('cookie'), secure, auth.user.id);
+    logSecurityEvent({
+      event: 'logout_all',
+      severity: 'info',
+      ip,
+      method: 'POST',
+      path: '/api/auth',
+      action: 'logout-all',
+      status: 200,
+      userId: auth.user.id,
+    });
     return jsonResponse({ ok: true }, 200, { 'Set-Cookie': clearedCookie });
   }
 
