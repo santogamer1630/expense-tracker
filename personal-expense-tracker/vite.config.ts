@@ -2,6 +2,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import { defineConfig, type Plugin } from 'vite';
+import { GET as aiGet, POST as aiPost } from './api/ai.ts';
 import { GET as authGet, POST as authPost } from './api/auth.ts';
 import { DELETE as stateDelete, GET as stateGet, POST as statePost } from './api/finance-state.ts';
 
@@ -62,6 +63,8 @@ function createApiMiddleware() {
     let webRes: Response | null = null;
     if (pathname === '/api/auth') {
       webRes = method === 'GET' ? await authGet(webReq) : method === 'POST' ? await authPost(webReq) : null;
+    } else if (pathname === '/api/ai') {
+      webRes = method === 'GET' ? await aiGet(webReq) : method === 'POST' ? await aiPost(webReq) : null;
     } else if (pathname === '/api/finance-state') {
       webRes =
         method === 'GET'

@@ -38,6 +38,16 @@ function getLedgerKey(userId: string): string {
   return `pet_ledger:user:${userId}`;
 }
 
+function stripLegacySecretsFromLedger(obj: Record<string, unknown>): Record<string, unknown> {
+  const settings = obj.settings;
+  if (settings && typeof settings === 'object' && !Array.isArray(settings) && 'geminiApiKey' in settings) {
+    const cleanSettings = { ...(settings as Record<string, unknown>) };
+    delete cleanSettings.geminiApiKey;
+    return { ...obj, settings: cleanSettings };
+  }
+  return obj;
+}
+
 /**
  * Loads the persisted ledger for the authenticated user and verifies ownership metadata
  * before exposing, overwriting, or deleting the resource.
@@ -66,7 +76,7 @@ async function loadVerifiedOwnedLedger(userId: string): Promise<VerifiedLedgerRe
       if (!inner || typeof inner !== 'object' || Array.isArray(inner)) {
         return { exists: true, forbidden: false, state: null };
       }
-      return { exists: true, forbidden: false, state: inner as Record<string, unknown> };
+      return { exists: true, forbidden: false, state: stripLegacySecretsFromLedger(inner as Record<string, unknown>) };
     }
 
     // Legacy pre-envelope record: reject if any embedded ownership marker points elsewhere
@@ -75,7 +85,7 @@ async function loadVerifiedOwnedLedger(userId: string): Promise<VerifiedLedgerRe
       return { exists: true, forbidden: true, state: null };
     }
 
-    return { exists: true, forbidden: false, state: obj };
+    return { exists: true, forbidden: false, state: stripLegacySecretsFromLedger(obj) };
   } catch {
     return { exists: false, forbidden: false, state: null };
   }
@@ -273,7 +283,7 @@ export async function POST(request: Request): Promise<Response> {
         __petOwnedLedger: true,
         ownerUserId: auth.user.id,
         updatedAt: new Date().toISOString(),
-        state: parsedObj,
+        state: stripLegacySecretsFromLedger(parsedObj),
       };
 
       const ok = await kvSet(getLedgerKey(auth.user.id), JSON.stringify(envelope));

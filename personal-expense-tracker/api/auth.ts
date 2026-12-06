@@ -317,7 +317,7 @@ async function handleAuthPost(ctx: {
         });
         if (sent.missingProvider) {
           return jsonResponse(
-            { error: 'Email delivery is not configured on the server (set RESEND_API_KEY in Vercel).' },
+            { error: 'Email delivery is not configured on the server.' },
             503
           );
         }
@@ -439,7 +439,7 @@ async function handleAuthPost(ctx: {
         });
         if (sent.missingProvider) {
           return jsonResponse(
-            { error: 'Email delivery is not configured on the server (set RESEND_API_KEY in Vercel).' },
+            { error: 'Email delivery is not configured on the server.' },
             503
           );
         }
@@ -583,7 +583,7 @@ async function handleAuthPost(ctx: {
         });
         if (sent.missingProvider) {
           return jsonResponse(
-            { error: 'Email delivery is not configured on the server (set RESEND_API_KEY in Vercel).' },
+            { error: 'Email delivery is not configured on the server.' },
             503
           );
         }

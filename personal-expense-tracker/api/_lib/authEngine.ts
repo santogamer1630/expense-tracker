@@ -756,6 +756,7 @@ export function getAuthEnvironmentStatus() {
   return {
     cloudStorage: isCloudStorageConfigured(),
     emailProviderConfigured: Boolean(process.env.RESEND_API_KEY?.trim()) || process.env.VERCEL !== '1',
+    geminiConfigured: Boolean(process.env.GEMINI_API_KEY?.trim()),
     maxLoginAttempts: MAX_LOGIN_FAILURES,
     sessionTtlMinutes: SESSION_TTL_SECONDS / 60,
     verifyTtlMinutes: VERIFY_TOKEN_TTL_SECONDS / 60,
