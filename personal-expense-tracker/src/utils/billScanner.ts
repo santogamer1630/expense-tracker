@@ -198,20 +198,13 @@ export async function analyzeReceiptWithGeminiOrLocal(
   },
   state: FinanceState
 ): Promise<ScannedReceipt> {
-  const apiKey = state.settings.geminiApiKey.trim();
   const fileName = options.file?.name || 'screenshot.png';
   const rawText = options.rawText?.trim() || '';
-
-  if (!apiKey) {
-    return parseReceiptTextLocally(rawText, fileName, state);
-  }
 
   const categoryNames = state.categories.map((c) => `${c.id}: ${c.name} (${c.type})`).join('\n');
   const accountNames = state.accounts.map((a) => `${a.id}: ${a.name} (${a.type})`).join('\n');
 
-  const parts: Array<Record<string, unknown>> = [
-    {
-      text: `Extract structured transaction data from this bill, invoice, or UPI/GPay screenshot.
+  const prompt = `Extract structured transaction data from this bill, invoice, or UPI/GPay screenshot.
 Return ONLY valid JSON with keys:
 {
   "title": string,
@@ -235,41 +228,26 @@ ACCOUNTS:
 ${accountNames}
 
 EXTRA TEXT/CONTEXT:
-${rawText || '(none)'}`,
-    },
-  ];
-
-  if (options.base64 && options.mimeType) {
-    parts.push({
-      inline_data: {
-        mime_type: options.mimeType,
-        data: options.base64,
-      },
-    });
-  }
+${rawText || '(none)'}`;
 
   try {
-    const res = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(apiKey)}`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          contents: [{ role: 'user', parts }],
-          generationConfig: {
-            temperature: 0.1,
-            responseMimeType: 'application/json',
-          },
-        }),
-      }
-    );
+    const res = await fetch('/api/ai?action=scan-bill', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
+      body: JSON.stringify({
+        prompt,
+        base64: options.base64,
+        mimeType: options.mimeType,
+      }),
+    });
 
     if (!res.ok) {
       return parseReceiptTextLocally(rawText, fileName, state);
     }
 
-    const json = await res.json();
-    const rawJsonText = json?.candidates?.[0]?.content?.parts?.[0]?.text;
+    const json = (await res.json()) as { available?: boolean; rawJsonText?: string };
+    const rawJsonText = json?.available ? json.rawJsonText : undefined;
     if (!rawJsonText) {
       return parseReceiptTextLocally(rawText, fileName, state);
     }

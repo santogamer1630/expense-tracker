@@ -12,7 +12,8 @@ const QUICK_CHIPS = [
 ];
 
 export function RealtimeAiChatbot({ onOpenSettings }: { onOpenSettings: () => void }) {
-  const { state } = useFinance();
+  const { state, authEnv } = useFinance();
+  const geminiEnabled = Boolean(authEnv?.geminiConfigured);
   const [isOpen, setIsOpen] = useState(false);
   const [input, setInput] = useState('');
   const [streaming, setStreaming] = useState(false);
@@ -26,7 +27,7 @@ export function RealtimeAiChatbot({ onOpenSettings }: { onOpenSettings: () => vo
         state.settings.referredBy ? ` (Welcome via ${state.settings.referredBy}!)` : ''
       } Ask me anything about your balances, spending, runway, or 2030 plan.`,
       timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-      mode: state.settings.geminiApiKey ? 'gemini' : 'local',
+      mode: geminiEnabled ? 'gemini' : 'local',
     },
   ]);
 
@@ -52,7 +53,7 @@ export function RealtimeAiChatbot({ onOpenSettings }: { onOpenSettings: () => vo
       role: 'assistant',
       content: 'Thinking...',
       timestamp: nowTime,
-      mode: state.settings.geminiApiKey ? 'gemini' : 'local',
+      mode: geminiEnabled ? 'gemini' : 'local',
     };
 
     setMessages((prev) => [...prev, userMsg, placeholderBot]);
@@ -102,19 +103,19 @@ export function RealtimeAiChatbot({ onOpenSettings }: { onOpenSettings: () => vo
               <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse shrink-0" />
             </div>
             <div className="text-[10px] text-zinc-400 truncate">
-              Hi {state.settings.userName} • {state.settings.geminiApiKey ? 'Gemini Live Stream' : 'Local Realtime AI'}
+              Hi {state.settings.userName} • {geminiEnabled ? 'Gemini Live Stream' : 'Local Realtime AI'}
             </div>
           </div>
         </div>
 
         <div className="flex items-center gap-1">
-          {!state.settings.geminiApiKey && (
+          {!geminiEnabled && (
             <button
               onClick={onOpenSettings}
               className="px-2 py-1 rounded-lg bg-zinc-900 border border-zinc-800 hover:border-zinc-600 text-[10px] text-zinc-300 flex items-center gap-1"
-              title="Connect Gemini API Key"
+              title="View AI Engine Settings"
             >
-              <Sparkles className="w-3 h-3" /> Gemini Key
+              <Sparkles className="w-3 h-3" /> AI Status
             </button>
           )}
           <button

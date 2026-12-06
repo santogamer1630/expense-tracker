@@ -687,7 +687,6 @@ export function createSeedState(): FinanceState {
       currency: 'INR',
       privacyMode: false,
       theme: 'dark',
-      geminiApiKey: (typeof import.meta !== 'undefined' && import.meta.env?.VITE_GEMINI_API_KEY) || '',
       userName: 'Santo',
       monthlySavingsTarget: 35000,
       lowRunwayAlertMonths: 3,

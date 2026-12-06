@@ -986,15 +986,7 @@ export function answerCfoLocally(question: string, state: FinanceState): string 
   ].join('\n');
 }
 
-export async function askGeminiCfo(
-  question: string,
-  state: FinanceState
-): Promise<{ text: string; mode: 'gemini' | 'local' }> {
-  const apiKey = state.settings.geminiApiKey.trim();
-  if (!apiKey) {
-    return { text: answerCfoLocally(question, state), mode: 'local' };
-  }
-
+function buildCfoContextSnapshot(state: FinanceState) {
   const balances = computeBalances(state.accounts);
   const runway = computeRunway(state);
   const monthStats = computeMonthStats(state.transactions);
@@ -1003,105 +995,7 @@ export async function askGeminiCfo(
   const recs = generateCfoRecommendations(state);
   const plan = generateCfoFinancialPlan(state);
 
-  const contextSnapshot = {
-    currency: state.settings.currency,
-    totalBalance: balances.totalBalance,
-    liquidCash: balances.liquidCash,
-    investments: balances.investments,
-    safeToSpend: safe.safeToSpend,
-    thisMonth: monthStats,
-    runway,
-    recommendations: recs,
-    plan2026to2030: plan,
-    accounts: state.accounts.map((a) => ({ name: a.name, type: a.type, balance: a.balance })),
-    topCategories: budgets.slice(0, 6).map((b) => ({
-      name: b.category.name,
-      spent: b.spent,
-      budget: b.budget,
-    })),
-    recentTransactions: state.transactions.slice(0, 12).map((t) => ({
-      date: t.date,
-      type: t.type,
-      amount: t.amount,
-      title: t.title,
-      merchant: t.merchant,
-    })),
-  };
-
-  try {
-    const res = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(apiKey)}`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          contents: [
-            {
-              role: 'user',
-              parts: [
-                {
-                  text: `You are Personal Expense Tracker AI CFO, a sharp, practical personal finance CFO focused on recommendations and multi-year planning through 2030. Never use the term "net worth"; refer to Total Balance, Liquid Cash, and Investments. Answer concisely with bullet points and exact numbers from the user's live financial snapshot below.\n\nLIVE FINANCIAL SNAPSHOT:\n${JSON.stringify(contextSnapshot)}\n\nUSER QUESTION: ${question}`,
-                },
-              ],
-            },
-          ],
-          generationConfig: { temperature: 0.35, maxOutputTokens: 650 },
-        }),
-      }
-    );
-
-    if (!res.ok) {
-      return {
-        text: `${answerCfoLocally(question, state)}\n\n*(Note: Gemini API returned HTTP ${res.status}; fell back to local CFO engine.)*`,
-        mode: 'local',
-      };
-    }
-
-    const data = await res.json();
-    const reply = data?.candidates?.[0]?.content?.parts?.[0]?.text;
-    if (reply) {
-      return { text: reply, mode: 'gemini' };
-    }
-    return { text: answerCfoLocally(question, state), mode: 'local' };
-  } catch {
-    return {
-      text: `${answerCfoLocally(question, state)}\n\n*(Offline or network blocked; used local CFO engine.)*`,
-      mode: 'local',
-    };
-  }
-}
-
-export async function streamGeminiCfo(
-  question: string,
-  state: FinanceState,
-  onPartial: (partialText: string, mode: 'gemini' | 'local') => void
-): Promise<{ text: string; mode: 'gemini' | 'local' }> {
-  const apiKey = state.settings.geminiApiKey.trim();
-
-  const streamLocal = async (text: string) => {
-    const words = text.split(/(\s+)/);
-    let acc = '';
-    for (let i = 0; i < words.length; i += 3) {
-      acc += words.slice(i, i + 3).join('');
-      onPartial(acc, 'local');
-      await new Promise((r) => setTimeout(r, 18));
-    }
-    return { text, mode: 'local' as const };
-  };
-
-  if (!apiKey) {
-    return streamLocal(answerCfoLocally(question, state));
-  }
-
-  const balances = computeBalances(state.accounts);
-  const runway = computeRunway(state);
-  const monthStats = computeMonthStats(state.transactions);
-  const budgets = computeCategoryBreakdown(state);
-  const safe = computeSafeToSpend(state);
-  const recs = generateCfoRecommendations(state);
-  const plan = generateCfoFinancialPlan(state);
-
-  const contextSnapshot = {
+  return {
     userName: state.settings.userName,
     referredBy: state.settings.referredBy || null,
     currency: state.settings.currency,
@@ -1127,70 +1021,79 @@ export async function streamGeminiCfo(
       merchant: t.merchant,
     })),
   };
+}
+
+export async function askGeminiCfo(
+  question: string,
+  state: FinanceState
+): Promise<{ text: string; mode: 'gemini' | 'local' }> {
+  try {
+    const res = await fetch('/api/ai?action=cfo', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
+      body: JSON.stringify({
+        question,
+        userName: state.settings.userName,
+        contextSnapshot: buildCfoContextSnapshot(state),
+      }),
+    });
+
+    if (!res.ok) {
+      return { text: answerCfoLocally(question, state), mode: 'local' };
+    }
+
+    const data = (await res.json()) as { available?: boolean; text?: string };
+    if (data?.available && data.text) {
+      return { text: data.text, mode: 'gemini' };
+    }
+    return { text: answerCfoLocally(question, state), mode: 'local' };
+  } catch {
+    return {
+      text: `${answerCfoLocally(question, state)}\n\n*(Offline or network blocked; used local CFO engine.)*`,
+      mode: 'local',
+    };
+  }
+}
+
+export async function streamGeminiCfo(
+  question: string,
+  state: FinanceState,
+  onPartial: (partialText: string, mode: 'gemini' | 'local') => void
+): Promise<{ text: string; mode: 'gemini' | 'local' }> {
+  const streamText = async (text: string, mode: 'gemini' | 'local') => {
+    const words = text.split(/(\s+)/);
+    let acc = '';
+    for (let i = 0; i < words.length; i += 3) {
+      acc += words.slice(i, i + 3).join('');
+      onPartial(acc, mode);
+      await new Promise((r) => setTimeout(r, 14));
+    }
+    return { text, mode };
+  };
 
   try {
-    const res = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse&key=${encodeURIComponent(apiKey)}`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          contents: [
-            {
-              role: 'user',
-              parts: [
-                {
-                  text: `You are Personal Expense Tracker's realtime AI CFO speaking directly to ${state.settings.userName}. Be practical, concise, and cite exact numbers from the user's live financial snapshot below. Never use the term "net worth"; refer to Total Balance, Liquid Cash, and Investments.\n\nLIVE FINANCIAL SNAPSHOT:\n${JSON.stringify(contextSnapshot)}\n\nUSER QUESTION: ${question}`,
-                },
-              ],
-            },
-          ],
-          generationConfig: { temperature: 0.35, maxOutputTokens: 700 },
-        }),
-      }
-    );
+    const res = await fetch('/api/ai?action=cfo', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
+      body: JSON.stringify({
+        question,
+        userName: state.settings.userName,
+        contextSnapshot: buildCfoContextSnapshot(state),
+      }),
+    });
 
-    if (!res.ok || !res.body) {
-      return streamLocal(
-        `${answerCfoLocally(question, state)}\n\n*(Gemini API HTTP ${res.status}; streamed via local AI CFO.)*`
-      );
+    if (!res.ok) {
+      return streamText(answerCfoLocally(question, state), 'local');
     }
 
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = '';
-    let fullText = '';
-
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split('\n');
-      buffer = lines.pop() || '';
-
-      for (const line of lines) {
-        const trimmed = line.trim();
-        if (!trimmed.startsWith('data:')) continue;
-        const jsonStr = trimmed.slice(5).trim();
-        if (!jsonStr || jsonStr === '[DONE]') continue;
-        try {
-          const parsed = JSON.parse(jsonStr);
-          const chunk = parsed?.candidates?.[0]?.content?.parts?.[0]?.text;
-          if (chunk) {
-            fullText += chunk;
-            onPartial(fullText, 'gemini');
-          }
-        } catch {
-          // ignore partial JSON frames
-        }
-      }
+    const data = (await res.json()) as { available?: boolean; text?: string };
+    if (data?.available && data.text) {
+      return streamText(data.text, 'gemini');
     }
-
-    if (fullText.trim()) {
-      return { text: fullText, mode: 'gemini' };
-    }
-    return streamLocal(answerCfoLocally(question, state));
+    return streamText(answerCfoLocally(question, state), 'local');
   } catch {
-    return streamLocal(answerCfoLocally(question, state));
+    return streamText(answerCfoLocally(question, state), 'local');
   }
 }

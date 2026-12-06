@@ -9,7 +9,7 @@ import {
 } from '../utils/billScanner';
 
 export function BillScannerView({ onSaved }: { onSaved: () => void }) {
-  const { state, addTransaction, learnMerchantRule } = useFinance();
+  const { state, authEnv, addTransaction, learnMerchantRule } = useFinance();
   const fileRef = useRef<HTMLInputElement>(null);
 
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
@@ -181,7 +181,7 @@ export function BillScannerView({ onSaved }: { onSaved: () => void }) {
               <Sparkles className="w-4 h-4" />
               {scanning
                 ? 'Analyzing Bill...'
-                : state.settings.geminiApiKey
+                : authEnv?.geminiConfigured
                   ? 'Analyze with Gemini Vision'
                   : 'Analyze & Auto-Categorize'}
             </button>

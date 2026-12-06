@@ -10,6 +10,7 @@ export interface AuthUser {
 export interface AuthEnvStatus {
   cloudStorage: boolean;
   emailProviderConfigured: boolean;
+  geminiConfigured?: boolean;
   maxLoginAttempts: number;
   sessionTtlMinutes: number;
   verifyTtlMinutes: number;
@@ -92,4 +93,34 @@ export function logoutSession() {
 
 export function logoutAllSessions() {
   return postAuth('logout-all', {});
+}
+
+export async function testServerGeminiConnection(): Promise<{
+  available: boolean;
+  ok: boolean;
+  upstreamStatus?: number;
+  error?: string;
+}> {
+  try {
+    const res = await fetch('/api/ai?action=test', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
+      body: JSON.stringify({}),
+    });
+    const data = (await res.json()) as {
+      available?: boolean;
+      ok?: boolean;
+      upstreamStatus?: number;
+      error?: string;
+    };
+    return {
+      available: Boolean(data.available),
+      ok: Boolean(data.ok),
+      upstreamStatus: data.upstreamStatus,
+      error: data.error,
+    };
+  } catch {
+    return { available: false, ok: false, error: 'Network error while testing server AI.' };
+  }
 }

@@ -129,10 +129,12 @@ function applyTxToAccounts(
 
 function normalizeLoadedState(raw: FinanceState | null, user: AuthUser): FinanceState {
   const base = raw || createEmptyState();
+  const cleanSettings = { ...(base.settings as unknown as Record<string, unknown>) };
+  delete cleanSettings.geminiApiKey;
   return {
     ...base,
     settings: {
-      ...base.settings,
+      ...(cleanSettings as unknown as FinanceState['settings']),
       lowRunwayAlertMonths: base.settings.lowRunwayAlertMonths ?? 3,
       defaultDebitAccountId: base.settings.defaultDebitAccountId || base.accounts[0]?.id || 'acc_gpay',
       autoLearnMerchantRules: base.settings.autoLearnMerchantRules ?? true,

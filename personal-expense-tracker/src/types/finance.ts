@@ -109,7 +109,6 @@ export interface AppSettings {
   currency: CurrencyCode;
   privacyMode: boolean;
   theme: 'dark';
-  geminiApiKey: string;
   userName: string;
   referredBy?: string;
   monthlySavingsTarget: number;

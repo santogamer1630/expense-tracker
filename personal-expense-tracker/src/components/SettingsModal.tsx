@@ -2,8 +2,6 @@ import { useRef, useState } from 'react';
 import {
   CheckCircle2,
   Download,
-  Eye,
-  EyeOff,
   FileSpreadsheet,
   KeyRound,
   Lock,
@@ -16,6 +14,7 @@ import {
 } from 'lucide-react';
 import { useFinance } from '../context/FinanceContext';
 import type { CurrencyCode, FinanceState } from '../types/finance';
+import { testServerGeminiConnection } from '../utils/authClient';
 import { toISODate } from '../utils/formatters';
 import { exportFinanceWorkbook, parseImportedSpreadsheet } from '../utils/spreadsheet';
 
@@ -23,6 +22,7 @@ export function SettingsModal({ isOpen, onClose }: { isOpen: boolean; onClose: (
   const {
     state,
     authUser,
+    authEnv,
     storageMode,
     browserPersistent,
     changePassword,
@@ -39,7 +39,6 @@ export function SettingsModal({ isOpen, onClose }: { isOpen: boolean; onClose: (
   const jsonInputRef = useRef<HTMLInputElement>(null);
   const sheetInputRef = useRef<HTMLInputElement>(null);
 
-  const [showKey, setShowKey] = useState(false);
   const [testingKey, setTestingKey] = useState(false);
   const [keyStatus, setKeyStatus] = useState<string | null>(null);
   const [importStatus, setImportStatus] = useState<string | null>(null);
@@ -93,35 +92,17 @@ export function SettingsModal({ isOpen, onClose }: { isOpen: boolean; onClose: (
   };
 
   const handleTestGeminiKey = async () => {
-    const key = state.settings.geminiApiKey.trim();
-    if (!key) {
-      setKeyStatus('Enter an API key first.');
-      return;
-    }
     setTestingKey(true);
     setKeyStatus(null);
-    try {
-      const res = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(key)}`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            contents: [{ role: 'user', parts: [{ text: 'Reply with OK' }] }],
-            generationConfig: { maxOutputTokens: 10 },
-          }),
-        }
-      );
-      if (res.ok) {
-        setKeyStatus('Connected ✓ Gemini 2.5 Flash is ready.');
-      } else {
-        setKeyStatus(`API returned HTTP ${res.status}. Check your key.`);
-      }
-    } catch {
-      setKeyStatus('Network error while testing key.');
-    } finally {
-      setTestingKey(false);
+    const result = await testServerGeminiConnection();
+    if (!result.available) {
+      setKeyStatus('Server Gemini AI is not configured yet (using Local Intelligence Engine).');
+    } else if (result.ok) {
+      setKeyStatus('Connected ✓ Server Gemini 2.5 Flash proxy is ready.');
+    } else {
+      setKeyStatus(`Gemini proxy returned HTTP ${result.upstreamStatus ?? 'error'}. Check server configuration.`);
     }
+    setTestingKey(false);
   };
 
   const handleChangePassword = async (e: React.FormEvent) => {
@@ -370,60 +351,26 @@ export function SettingsModal({ isOpen, onClose }: { isOpen: boolean; onClose: (
             )}
           </div>
 
-          {/* Gemini AI Key */}
+          {/* Server-Managed Gemini AI Status */}
           <div className="pt-4 border-t border-zinc-800 space-y-2">
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between gap-2">
               <label className="flex items-center gap-1.5 text-zinc-300 font-semibold">
-                <KeyRound className="w-3.5 h-3.5 text-zinc-300" /> Gemini AI API Key
+                <KeyRound className="w-3.5 h-3.5 text-zinc-300" /> AI Engine (Server-Managed)
               </label>
-              <a
-                href="https://aistudio.google.com/apikey"
-                target="_blank"
-                rel="noreferrer"
-                className="text-[11px] text-zinc-300 hover:text-white underline"
-              >
-                Get free key from Google AI Studio →
-              </a>
-            </div>
-            <div className="flex gap-2">
-              <div className="relative flex-1">
-                <input
-                  type={showKey ? 'text' : 'password'}
-                  value={state.settings.geminiApiKey}
-                  onChange={(e) => {
-                    updateSettings({ geminiApiKey: e.target.value });
-                    setKeyStatus(null);
-                  }}
-                  placeholder="Paste AIza... key here"
-                  className="w-full pl-3 pr-9 py-2 rounded-xl bg-black border border-zinc-800 text-white text-sm"
-                />
-                <button
-                  type="button"
-                  onClick={() => setShowKey(!showKey)}
-                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-zinc-400 hover:text-white"
-                >
-                  {showKey ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                </button>
-              </div>
-              <button
-                type="button"
-                onClick={async () => {
-                  await forceSaveNow();
-                  setKeyStatus('API key saved ✓');
-                }}
-                className="px-3 py-2 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-zinc-100 font-semibold shrink-0"
-              >
-                Save Key
-              </button>
               <button
                 type="button"
                 onClick={handleTestGeminiKey}
                 disabled={testingKey}
-                className="px-3 py-2 rounded-xl bg-zinc-200 hover:bg-white text-black font-bold flex items-center gap-1 shrink-0"
+                className="px-3 py-1.5 rounded-xl bg-zinc-200 hover:bg-white text-black font-bold flex items-center gap-1 shrink-0"
               >
                 <Sparkles className="w-3.5 h-3.5" />
-                {testingKey ? 'Testing...' : 'Test'}
+                {testingKey ? 'Testing...' : 'Test AI Connection'}
               </button>
+            </div>
+            <div className="p-3 rounded-xl bg-black border border-zinc-800 text-[11px] text-zinc-400">
+              {authEnv?.geminiConfigured
+                ? 'Gemini Live AI is enabled securely on the server (API key is never stored in or sent to the browser).'
+                : 'Running Local CFO & Receipt Intelligence Engine. Optional server-side Gemini AI can be enabled in server environment variables.'}
             </div>
             {keyStatus && (
               <div className="text-[11px] text-zinc-200 flex items-center gap-1">

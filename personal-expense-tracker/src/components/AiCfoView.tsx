@@ -20,7 +20,8 @@ const QUICK_PROMPTS = [
 ];
 
 export function AiCfoView({ onOpenSettings }: { onOpenSettings: () => void }) {
-  const { state } = useFinance();
+  const { state, authEnv } = useFinance();
+  const geminiEnabled = Boolean(authEnv?.geminiConfigured);
   const { currency, privacyMode } = state.settings;
   const [stepUpPct, setStepUpPct] = useState(10);
   const [returnPct, setReturnPct] = useState(11);
@@ -35,10 +36,10 @@ export function AiCfoView({ onOpenSettings }: { onOpenSettings: () => void }) {
       id: 'cfo_welcome',
       role: 'assistant',
       content: `Hello ${state.settings.userName}! I'm your **Personal AI CFO** (${
-        state.settings.geminiApiKey ? 'Gemini Live Mode' : 'Local Intelligence Mode'
+        geminiEnabled ? 'Gemini Live Mode' : 'Local Intelligence Mode'
       }). Your Financial Health Score is **${health.total}/100 (${health.grade})**. Review your personalized recommendations and 2026–2030 plan below, or ask me anything.`,
       timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-      mode: state.settings.geminiApiKey ? 'gemini' : 'local',
+      mode: geminiEnabled ? 'gemini' : 'local',
     },
   ]);
   const [input, setInput] = useState('');
@@ -61,7 +62,7 @@ export function AiCfoView({ onOpenSettings }: { onOpenSettings: () => void }) {
       role: 'assistant',
       content: 'Analyzing...',
       timestamp: nowTime,
-      mode: state.settings.geminiApiKey ? 'gemini' : 'local',
+      mode: geminiEnabled ? 'gemini' : 'local',
     };
     setMessages((prev) => [...prev, userMsg, placeholderBot]);
     setInput('');
@@ -94,7 +95,7 @@ export function AiCfoView({ onOpenSettings }: { onOpenSettings: () => void }) {
           className="flex items-center gap-1.5 px-3 py-2 rounded-xl bg-zinc-950 border border-zinc-800 hover:border-zinc-500 text-xs text-zinc-200"
         >
           <Sparkles className="w-3.5 h-3.5 text-zinc-300" />
-          {state.settings.geminiApiKey ? 'Gemini API Connected' : 'Connect Gemini API Key'}
+          {geminiEnabled ? 'Gemini Live AI Active' : 'AI Settings'}
         </button>
       </div>
 
