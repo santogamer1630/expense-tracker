@@ -1,5 +1,5 @@
 import React, { createContext, useContext, useEffect, useRef, useState } from 'react';
-import { createEmptyState, createSeedState } from '../data/seedData';
+import { createEmptyState, createSeedState } from '../presets/ledgerDefaults';
 import type {
   Account,
   AppSettings,
