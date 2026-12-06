@@ -37,6 +37,7 @@ export function AuthView({
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [resetToken, setResetToken] = useState(initialResetToken);
+  const [honeypot, setHoneypot] = useState('');
   const [showPw, setShowPw] = useState(false);
 
   const [loading, setLoading] = useState(false);
@@ -57,7 +58,7 @@ export function AuthView({
     setNotice(null);
     setNeedsVerifyEmail(null);
     setLoading(true);
-    const res = await loginWithCredentials(email, password);
+    const res = await loginWithCredentials(email, password, honeypot);
     setLoading(false);
 
     if (!res.ok) {
@@ -83,6 +84,7 @@ export function AuthView({
       email,
       password,
       referredBy: referredBy || undefined,
+      ...(honeypot ? { website: honeypot } : {}),
     });
     setLoading(false);
 
@@ -226,6 +228,18 @@ export function AuthView({
 
         {mode === 'login' && (
           <form onSubmit={handleLogin} className="space-y-3.5">
+            <div className="sr-only" aria-hidden="true">
+              <label htmlFor="login_website_hp">Website</label>
+              <input
+                id="login_website_hp"
+                name="website"
+                type="text"
+                tabIndex={-1}
+                autoComplete="off"
+                value={honeypot}
+                onChange={(e) => setHoneypot(e.target.value)}
+              />
+            </div>
             <div>
               <label className="block text-[11px] text-zinc-400 mb-1">Email</label>
               <input
@@ -299,6 +313,18 @@ export function AuthView({
 
         {mode === 'register' && (
           <form onSubmit={handleRegister} className="space-y-3.5">
+            <div className="sr-only" aria-hidden="true">
+              <label htmlFor="reg_website_hp">Website</label>
+              <input
+                id="reg_website_hp"
+                name="website"
+                type="text"
+                tabIndex={-1}
+                autoComplete="off"
+                value={honeypot}
+                onChange={(e) => setHoneypot(e.target.value)}
+              />
+            </div>
             <div>
               <label className="block text-[11px] text-zinc-400 mb-1">Your Name</label>
               <input
