@@ -48,7 +48,8 @@ export async function GET(request: Request): Promise<Response> {
       return Response.json({ cloudConfigured: true, state: null }, { status: 200 });
     }
     const parsed = typeof data.result === 'string' ? JSON.parse(data.result) : data.result;
-    return Response.json({ cloudConfigured: true, state: parsed }, { status: 200 });
+    const finalState = typeof parsed === 'string' ? JSON.parse(parsed) : parsed;
+    return Response.json({ cloudConfigured: true, state: finalState }, { status: 200 });
   } catch (err) {
     return Response.json({ cloudConfigured: true, state: null, error: String(err) }, { status: 200 });
   }
@@ -65,13 +66,13 @@ export async function POST(request: Request): Promise<Response> {
     const bodyText = await request.text();
     JSON.parse(bodyText); // validate JSON
 
-    const res = await fetch(`${cfg.url}/set/${encodeURIComponent(key)}`, {
+    const res = await fetch(cfg.url, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${cfg.token}`,
         'Content-Type': 'application/json',
       },
-      body: JSON.stringify(bodyText),
+      body: JSON.stringify(['SET', key, bodyText]),
     });
 
     if (!res.ok) {
