@@ -1,5 +1,11 @@
 import crypto from 'node:crypto';
-import { logSecurityEvent } from './securityLogger.js';
+import {
+  buildSafeApiErrorResponse,
+  isIpTemporarilyBanned,
+  logSecurityEvent,
+  recordSuspiciousActivity,
+  trackTrafficAndDetectAnomalies,
+} from './securityLogger.js';
 import { isCloudStorageConfigured, kvDel, kvGet, kvIncrWithWindow, kvSet } from './storage.js';
 
 export class AuthConfigurationError extends Error {
@@ -521,16 +527,201 @@ export function sanitizeUser(user: ServerUserRecord, sessionExpiresAt: number): 
   };
 }
 
-export async function checkIpRateLimit(ip: string, bucket: string, max = MAX_IP_REQUESTS): Promise<number | null> {
-  const { count, ttlRemaining } = await kvIncrWithWindow(`pet_rl:${bucket}:${ip}`, RATE_LIMIT_WINDOW_SECONDS);
+export async function checkIpRateLimit(
+  ip: string,
+  bucket: string,
+  max = MAX_IP_REQUESTS,
+  windowSeconds = RATE_LIMIT_WINDOW_SECONDS
+): Promise<number | null> {
+  const safeIp = ip.replace(/[^a-zA-Z0-9._:-]/g, '_');
+  const { count, ttlRemaining } = await kvIncrWithWindow(`pet_rl:${bucket}:${safeIp}`, windowSeconds);
   if (count > max) return ttlRemaining;
   return null;
 }
 
-export async function checkScopedRateLimit(scope: string, max: number): Promise<number | null> {
-  const { count, ttlRemaining } = await kvIncrWithWindow(`pet_rl:${scope}`, RATE_LIMIT_WINDOW_SECONDS);
+export async function checkScopedRateLimit(
+  scope: string,
+  max: number,
+  windowSeconds = RATE_LIMIT_WINDOW_SECONDS
+): Promise<number | null> {
+  const { count, ttlRemaining } = await kvIncrWithWindow(`pet_rl:${scope}`, windowSeconds);
   if (count > max) return ttlRemaining;
   return null;
+}
+
+const AUTOMATED_BOT_UA_RE =
+  /(curl\/|wget\/|python-requests|python-urllib|aiohttp|httpx|scrapy|go-http-client|libwww-perl|apache-httpclient|sqlmap|nikto|nmap|masscan|zgrab|phantomjs|headlesschrome|puppeteer|playwright|selenium)/i;
+
+export function detectAutomatedBotRequest(request: Request): { blocked: boolean; reason?: string } {
+  const fetchSite = (request.headers.get('sec-fetch-site') || '').toLowerCase();
+  if (fetchSite === 'cross-site') {
+    return { blocked: true, reason: 'cross_site_request_blocked' };
+  }
+  const ua = (request.headers.get('user-agent') || '').trim();
+  if (!ua) {
+    return { blocked: true, reason: 'missing_user_agent' };
+  }
+  if (AUTOMATED_BOT_UA_RE.test(ua)) {
+    return { blocked: true, reason: 'automated_scraper_user_agent' };
+  }
+  return { blocked: false };
+}
+
+export function isHoneypotTriggered(body: Record<string, unknown> | null): boolean {
+  if (!body || typeof body !== 'object') return false;
+  for (const field of ['website', 'companyUrl', 'hp_token']) {
+    const val = body[field];
+    if (typeof val === 'string' && val.trim().length > 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export async function guardApiRequest(
+  request: Request,
+  path: string,
+  options?: {
+    action?: string;
+    burstLimit?: number;
+    sustainedLimit?: number;
+  }
+): Promise<{ ip: string; secure: boolean; blockedResponse?: Response }> {
+  const httpsViolation = enforceProductionHttps(request);
+  if (httpsViolation) {
+    return { ip: '0.0.0.0', secure: false, blockedResponse: httpsViolation };
+  }
+
+  const ip = getClientIp(request.headers);
+  const secure = isHttpsRequest(request.url, request.headers);
+
+  try {
+    const botCheck = detectAutomatedBotRequest(request);
+    if (botCheck.blocked) {
+      await recordSuspiciousActivity({
+        ip,
+        path,
+        method: request.method,
+        action: options?.action,
+        event: 'automated_bot_blocked',
+        status: 403,
+        reason: botCheck.reason,
+      });
+      return {
+        ip,
+        secure,
+        blockedResponse: Response.json(
+          { error: 'Automated scraping or cross-site requests are not permitted.' },
+          { status: 403, headers: { 'Cache-Control': 'no-store' } }
+        ),
+      };
+    }
+
+    const bannedRetry = await isIpTemporarilyBanned(ip);
+    if (bannedRetry) {
+      return {
+        ip,
+        secure,
+        blockedResponse: Response.json(
+          { error: `Too many abusive requests from this network. Try again in ${bannedRetry}s.` },
+          {
+            status: 429,
+            headers: { 'Cache-Control': 'no-store', 'Retry-After': String(bannedRetry) },
+          }
+        ),
+      };
+    }
+
+    const traffic = await trackTrafficAndDetectAnomalies(ip, path, request.method);
+    if (traffic.blocked) {
+      return {
+        ip,
+        secure,
+        blockedResponse: Response.json(
+          { error: 'Too many requests. Please slow down.' },
+          {
+            status: 429,
+            headers: { 'Cache-Control': 'no-store', 'Retry-After': String(traffic.retryAfter || 60) },
+          }
+        ),
+      };
+    }
+
+    const scopeKey = `${path.replace(/[^a-zA-Z0-9_-]/g, '_')}_${request.method.toLowerCase()}`;
+    if (options?.burstLimit) {
+      const retryAfter = await checkIpRateLimit(ip, `${scopeKey}_burst`, options.burstLimit, 60);
+      if (retryAfter) {
+        await recordSuspiciousActivity({
+          ip,
+          path,
+          method: request.method,
+          action: options.action,
+          event: 'endpoint_burst_rate_limited',
+          status: 429,
+        });
+        return {
+          ip,
+          secure,
+          blockedResponse: Response.json(
+            { error: `Too many requests in a short time. Wait ${retryAfter}s.` },
+            {
+              status: 429,
+              headers: {
+                'Cache-Control': 'no-store',
+                'Retry-After': String(retryAfter),
+                'X-RateLimit-Limit': String(options.burstLimit),
+                'X-RateLimit-Remaining': '0',
+              },
+            }
+          ),
+        };
+      }
+    }
+
+    if (options?.sustainedLimit) {
+      const retryAfter = await checkIpRateLimit(ip, `${scopeKey}_15m`, options.sustainedLimit, RATE_LIMIT_WINDOW_SECONDS);
+      if (retryAfter) {
+        await recordSuspiciousActivity({
+          ip,
+          path,
+          method: request.method,
+          action: options.action,
+          event: 'endpoint_sustained_rate_limited',
+          status: 429,
+        });
+        return {
+          ip,
+          secure,
+          blockedResponse: Response.json(
+            { error: `Rate limit exceeded. Try again in ${retryAfter}s.` },
+            {
+              status: 429,
+              headers: {
+                'Cache-Control': 'no-store',
+                'Retry-After': String(retryAfter),
+                'X-RateLimit-Limit': String(options.sustainedLimit),
+                'X-RateLimit-Remaining': '0',
+              },
+            }
+          ),
+        };
+      }
+    }
+
+    return { ip, secure };
+  } catch (error) {
+    return {
+      ip,
+      secure,
+      blockedResponse: buildSafeApiErrorResponse({
+        path,
+        method: request.method,
+        ip,
+        action: options?.action,
+        error,
+      }),
+    };
+  }
 }
 
 async function readWindowLockout(key: string, maxAttempts: number): Promise<number | null> {

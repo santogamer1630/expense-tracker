@@ -2,10 +2,8 @@ import {
   authenticateRequest,
   checkScopedRateLimit,
   detectForeignObjectReference,
-  enforceProductionHttps,
-  getClientIp,
+  guardApiRequest,
   isAllowedJsonContentType,
-  isHttpsRequest,
   isSameOriginPost,
   isValidUserId,
 } from './_lib/authEngine.js';
@@ -13,7 +11,6 @@ import {
   buildSafeApiErrorResponse,
   logSecurityEvent,
   recordSuspiciousActivity,
-  trackTrafficAndDetectAnomalies,
 } from './_lib/securityLogger.js';
 
 const MAX_AI_BODY_BYTES = 8 * 1024 * 1024; // 8 MB for base64 receipt images
@@ -42,21 +39,16 @@ function jsonResponse(body: unknown, status = 200, extraHeaders?: Record<string,
 }
 
 export async function GET(request: Request): Promise<Response> {
-  const httpsViolation = enforceProductionHttps(request);
-  if (httpsViolation) return httpsViolation;
-
-  const ip = getClientIp(request.headers);
   const action = getAction(request);
-  const secure = isHttpsRequest(request.url, request.headers);
+  const guard = await guardApiRequest(request, '/api/ai', {
+    action,
+    burstLimit: 10,
+    sustainedLimit: 30,
+  });
+  if (guard.blockedResponse) return guard.blockedResponse;
+  const { ip, secure } = guard;
 
   try {
-    const traffic = await trackTrafficAndDetectAnomalies(ip, '/api/ai', 'GET');
-    if (traffic.blocked) {
-      return jsonResponse({ error: 'Too many requests. Please slow down.' }, 429, {
-        'Retry-After': String(traffic.retryAfter || 60),
-      });
-    }
-
     const auth = await authenticateRequest(request.headers.get('cookie'), secure);
     if (!auth || !isValidUserId(auth.user.id)) {
       await recordSuspiciousActivity({
@@ -99,21 +91,16 @@ export async function GET(request: Request): Promise<Response> {
 }
 
 export async function POST(request: Request): Promise<Response> {
-  const httpsViolation = enforceProductionHttps(request);
-  if (httpsViolation) return httpsViolation;
-
-  const ip = getClientIp(request.headers);
   const action = getAction(request);
-  const secure = isHttpsRequest(request.url, request.headers);
+  const guard = await guardApiRequest(request, '/api/ai', {
+    action,
+    burstLimit: 8,
+    sustainedLimit: 35,
+  });
+  if (guard.blockedResponse) return guard.blockedResponse;
+  const { ip, secure } = guard;
 
   try {
-    const traffic = await trackTrafficAndDetectAnomalies(ip, '/api/ai', 'POST');
-    if (traffic.blocked) {
-      return jsonResponse({ error: 'Too many requests. Please slow down.' }, 429, {
-        'Retry-After': String(traffic.retryAfter || 60),
-      });
-    }
-
     if (!isSameOriginPost(request)) {
       await recordSuspiciousActivity({
         ip,
@@ -142,12 +129,28 @@ export async function POST(request: Request): Promise<Response> {
     const headers: Record<string, string> = {};
     if (auth.refreshedCookie) headers['Set-Cookie'] = auth.refreshedCookie;
 
-    const retryAfter = await checkScopedRateLimit(`ai_user:${auth.user.id}`, 30);
+    const retryAfter =
+      (await checkScopedRateLimit(`ai_burst_user:${auth.user.id}`, 6, 60)) ||
+      (await checkScopedRateLimit(`ai_user:${auth.user.id}`, 25));
     if (retryAfter) {
+      await recordSuspiciousActivity({
+        ip,
+        path: '/api/ai',
+        method: 'POST',
+        action,
+        event: 'ai_rate_limited',
+        status: 429,
+        userId: auth.user.id,
+      });
       return jsonResponse(
         { error: `AI request limit reached. Try again in ${retryAfter}s.` },
         429,
-        { ...headers, 'Retry-After': String(retryAfter) }
+        {
+          ...headers,
+          'Retry-After': String(retryAfter),
+          'X-RateLimit-Limit': '25',
+          'X-RateLimit-Remaining': '0',
+        }
       );
     }
 

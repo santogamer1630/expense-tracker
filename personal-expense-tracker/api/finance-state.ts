@@ -1,10 +1,10 @@
 import {
   authenticateRequest,
+  checkIpRateLimit,
+  checkScopedRateLimit,
   detectForeignObjectReference,
-  enforceProductionHttps,
-  getClientIp,
+  guardApiRequest,
   isAllowedJsonContentType,
-  isHttpsRequest,
   isSameOriginPost,
   isValidUserId,
 } from './_lib/authEngine.js';
@@ -12,7 +12,6 @@ import {
   buildSafeApiErrorResponse,
   logSecurityEvent,
   recordSuspiciousActivity,
-  trackTrafficAndDetectAnomalies,
 } from './_lib/securityLogger.js';
 import { isCloudStorageConfigured, kvDel, kvGet, kvSet } from './_lib/storage.js';
 
@@ -100,20 +99,14 @@ function buildHeaders(refreshedCookie?: string): Record<string, string> {
 }
 
 export async function GET(request: Request): Promise<Response> {
-  const httpsViolation = enforceProductionHttps(request);
-  if (httpsViolation) return httpsViolation;
+  const guard = await guardApiRequest(request, '/api/finance-state', {
+    burstLimit: 15,
+    sustainedLimit: 60,
+  });
+  if (guard.blockedResponse) return guard.blockedResponse;
+  const { ip, secure } = guard;
 
-  const ip = getClientIp(request.headers);
-  const secure = isHttpsRequest(request.url, request.headers);
   try {
-    const traffic = await trackTrafficAndDetectAnomalies(ip, '/api/finance-state', 'GET');
-    if (traffic.blocked) {
-      return Response.json(
-        { error: 'Too many requests. Please slow down.' },
-        { status: 429, headers: { 'Cache-Control': 'no-store', 'Retry-After': String(traffic.retryAfter || 60) } }
-      );
-    }
-
     const auth = await authenticateRequest(request.headers.get('cookie'), secure);
     if (!auth || !isValidUserId(auth.user.id)) {
       await recordSuspiciousActivity({
@@ -130,6 +123,13 @@ export async function GET(request: Request): Promise<Response> {
     }
 
     const headers = buildHeaders(auth.refreshedCookie);
+    const userRetryAfter = await checkScopedRateLimit(`state_read:${auth.user.id}`, 60);
+    if (userRetryAfter) {
+      return Response.json(
+        { error: `Too many ledger reads. Try again in ${userRetryAfter}s.` },
+        { status: 429, headers: { ...headers, 'Retry-After': String(userRetryAfter) } }
+      );
+    }
     const idorError = detectForeignObjectReference(request, null, auth.user.id);
     if (idorError) {
       await recordSuspiciousActivity({
@@ -174,20 +174,14 @@ export async function GET(request: Request): Promise<Response> {
 }
 
 export async function POST(request: Request): Promise<Response> {
-  const httpsViolation = enforceProductionHttps(request);
-  if (httpsViolation) return httpsViolation;
+  const guard = await guardApiRequest(request, '/api/finance-state', {
+    burstLimit: 20,
+    sustainedLimit: 80,
+  });
+  if (guard.blockedResponse) return guard.blockedResponse;
+  const { ip, secure } = guard;
 
-  const ip = getClientIp(request.headers);
-  const secure = isHttpsRequest(request.url, request.headers);
   try {
-    const traffic = await trackTrafficAndDetectAnomalies(ip, '/api/finance-state', 'POST');
-    if (traffic.blocked) {
-      return Response.json(
-        { ok: false, error: 'Too many requests. Please slow down.' },
-        { status: 429, headers: { 'Cache-Control': 'no-store', 'Retry-After': String(traffic.retryAfter || 60) } }
-      );
-    }
-
     if (!isSameOriginPost(request)) {
       await recordSuspiciousActivity({
         ip,
@@ -215,6 +209,13 @@ export async function POST(request: Request): Promise<Response> {
     }
 
     const headers = buildHeaders(auth.refreshedCookie);
+    const userRetryAfter = await checkScopedRateLimit(`state_write:${auth.user.id}`, 80);
+    if (userRetryAfter) {
+      return Response.json(
+        { ok: false, error: `Too many save requests. Try again in ${userRetryAfter}s.` },
+        { status: 429, headers: { ...headers, 'Retry-After': String(userRetryAfter) } }
+      );
+    }
     try {
       const bodyText = await request.text();
       if (bodyText.length > MAX_LEDGER_BODY_BYTES) {
@@ -329,20 +330,14 @@ export async function POST(request: Request): Promise<Response> {
 }
 
 export async function DELETE(request: Request): Promise<Response> {
-  const httpsViolation = enforceProductionHttps(request);
-  if (httpsViolation) return httpsViolation;
+  const guard = await guardApiRequest(request, '/api/finance-state', {
+    burstLimit: 3,
+    sustainedLimit: 5,
+  });
+  if (guard.blockedResponse) return guard.blockedResponse;
+  const { ip, secure } = guard;
 
-  const ip = getClientIp(request.headers);
-  const secure = isHttpsRequest(request.url, request.headers);
   try {
-    const traffic = await trackTrafficAndDetectAnomalies(ip, '/api/finance-state', 'DELETE');
-    if (traffic.blocked) {
-      return Response.json(
-        { ok: false, error: 'Too many requests. Please slow down.' },
-        { status: 429, headers: { 'Cache-Control': 'no-store', 'Retry-After': String(traffic.retryAfter || 60) } }
-      );
-    }
-
     if (!isSameOriginPost(request)) {
       await recordSuspiciousActivity({
         ip,
@@ -370,6 +365,15 @@ export async function DELETE(request: Request): Promise<Response> {
     }
 
     const headers = buildHeaders(auth.refreshedCookie);
+    const delRetryAfter =
+      (await checkIpRateLimit(ip, 'state_delete_ip', 5)) ||
+      (await checkScopedRateLimit(`state_delete:${auth.user.id}`, 5));
+    if (delRetryAfter) {
+      return Response.json(
+        { ok: false, error: `Too many delete requests. Try again in ${delRetryAfter}s.` },
+        { status: 429, headers: { ...headers, 'Retry-After': String(delRetryAfter) } }
+      );
+    }
     let bodyObj: Record<string, unknown> | null = null;
     try {
       const raw = await request.text();

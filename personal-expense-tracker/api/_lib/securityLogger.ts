@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { kvIncrWithWindow } from './storage.js';
+import { kvGet, kvIncrWithWindow } from './storage.js';
 
 export type SecuritySeverity = 'info' | 'warn' | 'error';
 
@@ -18,9 +18,13 @@ export interface SecurityEventInput {
 }
 
 const TRAFFIC_WINDOW_SECONDS = 15 * 60;
+const TRAFFIC_BURST_SECONDS = 60;
+const TRAFFIC_BURST_BLOCK_THRESHOLD = 45;
 const TRAFFIC_WARN_THRESHOLD = 120;
 const TRAFFIC_BLOCK_THRESHOLD = 180;
 const SUSPICIOUS_BURST_WARN_THRESHOLD = 10;
+const IP_BAN_THRESHOLD = 15;
+const IP_BAN_SECONDS = 15 * 60;
 
 export function maskEmail(email: string | undefined): { masked?: string; hashPrefix?: string } {
   if (!email) return {};
@@ -131,9 +135,37 @@ export async function recordSuspiciousActivity(options: {
         },
       });
     }
+    if (count >= IP_BAN_THRESHOLD) {
+      await kvIncrWithWindow(`pet_sec:banned_ip:${safeIp}`, IP_BAN_SECONDS);
+      logSecurityEvent({
+        event: 'SECURITY_ALERT_ABUSIVE_IP_TEMP_BANNED',
+        severity: 'error',
+        ip: options.ip,
+        path: options.path,
+        method: options.method,
+        status: 429,
+        reason: 'Repeated suspicious failures triggered temporary abusive IP lockout.',
+        details: { failureCount: count, banSeconds: IP_BAN_SECONDS },
+      });
+    }
   } catch {
     // Do not break request flow if telemetry increment fails
   }
+}
+
+export async function isIpTemporarilyBanned(ip: string): Promise<number | null> {
+  try {
+    const safeIp = ip.replace(/[^a-zA-Z0-9._:-]/g, '_');
+    const raw = await kvGet(`pet_sec:banned_ip:${safeIp}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { count?: number; expiresAt?: number };
+    if (parsed?.expiresAt && parsed.expiresAt > Date.now()) {
+      return Math.max(1, Math.ceil((parsed.expiresAt - Date.now()) / 1000));
+    }
+  } catch {
+    // ignore
+  }
+  return null;
 }
 
 export async function trackTrafficAndDetectAnomalies(
@@ -143,8 +175,24 @@ export async function trackTrafficAndDetectAnomalies(
 ): Promise<{ blocked: boolean; retryAfter?: number }> {
   try {
     const safeIp = ip.replace(/[^a-zA-Z0-9._:-]/g, '_');
-    const { count, ttlRemaining } = await kvIncrWithWindow(`pet_sec:traffic:${safeIp}`, TRAFFIC_WINDOW_SECONDS);
-    if (count === TRAFFIC_WARN_THRESHOLD) {
+    const [burst, sustained] = await Promise.all([
+      kvIncrWithWindow(`pet_sec:burst:${safeIp}`, TRAFFIC_BURST_SECONDS),
+      kvIncrWithWindow(`pet_sec:traffic:${safeIp}`, TRAFFIC_WINDOW_SECONDS),
+    ]);
+    if (burst.count > TRAFFIC_BURST_BLOCK_THRESHOLD) {
+      logSecurityEvent({
+        event: 'SECURITY_ALERT_BURST_THROTTLED',
+        severity: 'error',
+        ip,
+        path,
+        method,
+        status: 429,
+        reason: 'Automated rapid request burst exceeded 60-second limit.',
+        details: { burstCount: burst.count, retryAfterSec: burst.ttlRemaining },
+      });
+      return { blocked: true, retryAfter: burst.ttlRemaining };
+    }
+    if (sustained.count === TRAFFIC_WARN_THRESHOLD) {
       logSecurityEvent({
         event: 'SECURITY_ALERT_UNUSUAL_TRAFFIC_SPIKE',
         severity: 'warn',
@@ -152,10 +200,10 @@ export async function trackTrafficAndDetectAnomalies(
         path,
         method,
         reason: 'High request volume detected from client IP in 15-minute window.',
-        details: { requestCount: count, windowRemainingSec: ttlRemaining },
+        details: { requestCount: sustained.count, windowRemainingSec: sustained.ttlRemaining },
       });
     }
-    if (count > TRAFFIC_BLOCK_THRESHOLD) {
+    if (sustained.count > TRAFFIC_BLOCK_THRESHOLD) {
       logSecurityEvent({
         event: 'SECURITY_ALERT_TRAFFIC_THROTTLED',
         severity: 'error',
@@ -164,9 +212,9 @@ export async function trackTrafficAndDetectAnomalies(
         method,
         status: 429,
         reason: 'Excessive traffic threshold exceeded; request throttled.',
-        details: { requestCount: count, retryAfterSec: ttlRemaining },
+        details: { requestCount: sustained.count, retryAfterSec: sustained.ttlRemaining },
       });
-      return { blocked: true, retryAfter: ttlRemaining };
+      return { blocked: true, retryAfter: sustained.ttlRemaining };
     }
   } catch {
     // Fail open only for telemetry tracking

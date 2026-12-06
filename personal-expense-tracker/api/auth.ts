@@ -11,14 +11,14 @@ import {
   createPasswordResetToken,
   createSession,
   detectForeignObjectReference,
-  enforceProductionHttps,
   escapeHtml,
   getAuthEnvironmentStatus,
-  getClientIp,
   getDummyVerifyDelay,
   getUserByEmail,
+  guardApiRequest,
   hashPassword,
   isAllowedJsonContentType,
+  isHoneypotTriggered,
   isHttpsRequest,
   isSameOriginPost,
   isValidEmail,
@@ -37,7 +37,6 @@ import {
   buildSafeApiErrorResponse,
   logSecurityEvent,
   recordSuspiciousActivity,
-  trackTrafficAndDetectAnomalies,
 } from './_lib/securityLogger.js';
 
 const MAX_AUTH_BODY_BYTES = 16 * 1024;
@@ -85,23 +84,16 @@ function getAction(request: Request): string {
 }
 
 export async function GET(request: Request): Promise<Response> {
-  const httpsViolation = enforceProductionHttps(request);
-  if (httpsViolation) return httpsViolation;
-
   const action = getAction(request);
-  const ip = getClientIp(request.headers);
-  const secure = isHttpsRequest(request.url, request.headers);
+  const guard = await guardApiRequest(request, '/api/auth', {
+    action: action || 'me',
+    burstLimit: 15,
+    sustainedLimit: 45,
+  });
+  if (guard.blockedResponse) return guard.blockedResponse;
+  const { ip, secure } = guard;
 
   try {
-    const traffic = await trackTrafficAndDetectAnomalies(ip, '/api/auth', 'GET');
-    if (traffic.blocked) {
-      return jsonResponse(
-        { error: 'Too many requests. Please slow down.' },
-        429,
-        { 'Retry-After': String(traffic.retryAfter || 60) }
-      );
-    }
-
     if (action === 'me' || !action) {
       const auth = await authenticateRequest(request.headers.get('cookie'), secure);
       const idorError = detectForeignObjectReference(request, null, auth?.user.id);
@@ -144,24 +136,17 @@ export async function GET(request: Request): Promise<Response> {
 }
 
 export async function POST(request: Request): Promise<Response> {
-  const httpsViolation = enforceProductionHttps(request);
-  if (httpsViolation) return httpsViolation;
-
   const action = getAction(request);
-  const ip = getClientIp(request.headers);
-  const secure = isHttpsRequest(request.url, request.headers);
+  const guard = await guardApiRequest(request, '/api/auth', {
+    action,
+    burstLimit: 20,
+    sustainedLimit: 60,
+  });
+  if (guard.blockedResponse) return guard.blockedResponse;
+  const { ip, secure } = guard;
   const appOrigin = getAppOrigin(request);
 
   try {
-    const traffic = await trackTrafficAndDetectAnomalies(ip, '/api/auth', 'POST');
-    if (traffic.blocked) {
-      return jsonResponse(
-        { error: 'Too many requests. Please slow down.' },
-        429,
-        { 'Retry-After': String(traffic.retryAfter || 60) }
-      );
-    }
-
     if (!isSameOriginPost(request)) {
       await recordSuspiciousActivity({
         ip,
@@ -234,6 +219,19 @@ async function handleAuthPost(ctx: {
     return jsonResponse({ error: 'Invalid JSON request body.' }, 400);
   }
 
+  if (isHoneypotTriggered(body)) {
+    await recordSuspiciousActivity({
+      ip,
+      path: '/api/auth',
+      method: 'POST',
+      action,
+      event: 'bot_honeypot_triggered',
+      status: 403,
+      reason: 'Hidden honeypot field populated by automated bot.',
+    });
+    return jsonResponse({ error: 'Automated submission blocked.' }, 403);
+  }
+
   if (hasPrivilegedBodyFields(body)) {
     await recordSuspiciousActivity({
       ip,
@@ -265,7 +263,9 @@ async function handleAuthPost(ctx: {
   }
 
   if (action === 'register') {
-    const retryAfter = await checkIpRateLimit(ip, 'register_ip', 5);
+    const retryAfter =
+      (await checkIpRateLimit(ip, 'register_burst_ip', 3, 60)) ||
+      (await checkIpRateLimit(ip, 'register_ip', 5));
     if (retryAfter) {
       await recordSuspiciousActivity({
         ip,
@@ -289,6 +289,16 @@ async function handleAuthPost(ctx: {
 
     if (!name) return jsonResponse({ error: 'Name is required.' }, 400);
     if (!isValidEmail(email)) return jsonResponse({ error: 'Enter a valid email address.' }, 400);
+
+    const emailRetryAfter = await checkScopedRateLimit(`register_email:${sha256Hex(email)}`, 3);
+    if (emailRetryAfter) {
+      return jsonResponse(
+        { error: `Too many signup attempts for this email. Try again in ${emailRetryAfter}s.` },
+        429,
+        { 'Retry-After': String(emailRetryAfter) }
+      );
+    }
+
     const pwErr = validatePasswordStrength(password);
     if (pwErr) return jsonResponse({ error: pwErr }, 400);
 
@@ -381,6 +391,14 @@ async function handleAuthPost(ctx: {
   }
 
   if (action === 'verify-email') {
+    const verifyRetry = await checkIpRateLimit(ip, 'verify_ip', 10);
+    if (verifyRetry) {
+      return jsonResponse(
+        { error: `Too many verification attempts. Try again in ${verifyRetry}s.` },
+        429,
+        { 'Retry-After': String(verifyRetry) }
+      );
+    }
     const token = String(body.token || '').trim();
     const user = await consumeEmailVerificationToken(token);
     if (!user) {
@@ -415,7 +433,9 @@ async function handleAuthPost(ctx: {
 
   if (action === 'resend-verification') {
     const email = normalizeEmail(String(body.email || ''));
-    const retryAfter = await checkIpRateLimit(ip, `resend_${sha256Hex(email)}`, 3);
+    const retryAfter =
+      (await checkIpRateLimit(ip, 'resend_ip', 5)) ||
+      (await checkIpRateLimit(ip, `resend_${sha256Hex(email)}`, 3));
     if (retryAfter) {
       return jsonResponse(
         { error: `Please wait ${retryAfter}s before requesting another email.` },
@@ -455,7 +475,9 @@ async function handleAuthPost(ctx: {
     const email = normalizeEmail(String(body.email || ''));
     const password = String(body.password || '');
 
-    const retryAfter = await checkLoginRateLimit(ip, email);
+    const retryAfter =
+      (await checkIpRateLimit(ip, 'login_burst_ip', 8, 60)) ||
+      (await checkLoginRateLimit(ip, email));
     if (retryAfter) {
       await recordSuspiciousActivity({
         ip,
@@ -558,7 +580,9 @@ async function handleAuthPost(ctx: {
 
   if (action === 'forgot-password') {
     const email = normalizeEmail(String(body.email || ''));
-    const retryAfter = await checkIpRateLimit(ip, `forgot_${sha256Hex(email)}`, 3);
+    const retryAfter =
+      (await checkIpRateLimit(ip, 'forgot_ip', 5)) ||
+      (await checkIpRateLimit(ip, `forgot_${sha256Hex(email)}`, 3));
     if (retryAfter) {
       return jsonResponse(
         { error: `Too many reset requests. Try again in ${retryAfter}s.` },
