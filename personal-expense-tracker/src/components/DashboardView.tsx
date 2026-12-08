@@ -509,7 +509,9 @@ export function DashboardView({ onNavigate, onQuickAdd, onEditTx }: DashboardVie
 
           <div className="rounded-2xl bg-zinc-950/90 border border-zinc-800 p-4 sm:p-5">
             <div className="flex items-center justify-between mb-3">
-              <h3 className="text-sm font-semibold text-white">Upcoming Recurring Bills</h3>
+              <h3 className="text-sm font-semibold text-white">
+                Upcoming Recurring Bills{selectedAccount ? ` (${selectedAccount.name})` : ''}
+              </h3>
               <button
                 onClick={() => onNavigate('recurring')}
                 className="text-xs text-zinc-300 hover:text-white font-medium"
@@ -517,26 +519,41 @@ export function DashboardView({ onNavigate, onQuickAdd, onEditTx }: DashboardVie
                 View All →
               </button>
             </div>
-            {safe.upcomingItems.length === 0 ? (
-              <p className="text-xs text-zinc-400">No upcoming bills in the next 30 days.</p>
-            ) : (
-              <div className="space-y-2">
-                {safe.upcomingItems.slice(0, 4).map((r) => (
-                  <div
-                    key={r.id}
-                    className="flex items-center justify-between py-2 border-b border-zinc-800/70 last:border-0 text-xs"
-                  >
-                    <div>
-                      <div className="font-medium text-zinc-200">{r.title}</div>
-                      <div className="text-zinc-400">Due {formatDateLabel(r.nextDueDate)}</div>
+            {(() => {
+              const scopedUpcoming = selectedAccount
+                ? safe.upcomingItems.filter((r) => r.accountId === selectedAccount.id)
+                : safe.upcomingItems;
+              if (scopedUpcoming.length === 0) {
+                return (
+                  <p className="text-xs text-zinc-400">
+                    No upcoming bills{selectedAccount ? ` on ${selectedAccount.name}` : ''} in the next 30 days.
+                  </p>
+                );
+              }
+              return (
+                <div className="space-y-2">
+                  {scopedUpcoming.slice(0, 4).map((r) => (
+                    <div
+                      key={r.id}
+                      className="flex items-center justify-between py-2 border-b border-zinc-800/70 last:border-0 text-xs"
+                    >
+                      <div>
+                        <div className="font-medium text-zinc-200">{r.title}</div>
+                        <div className="text-zinc-400">
+                          Due {formatDateLabel(r.nextDueDate)}
+                          {!selectedAccount && accMap.get(r.accountId)
+                            ? ` • ${accMap.get(r.accountId)?.name}`
+                            : ''}
+                        </div>
+                      </div>
+                      <div className="font-semibold text-rose-300">
+                        -{formatCurrency(r.amount, currency, privacyMode)}
+                      </div>
                     </div>
-                    <div className="font-semibold text-rose-300">
-                      -{formatCurrency(r.amount, currency, privacyMode)}
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
+                  ))}
+                </div>
+              );
+            })()}
           </div>
         </div>
       </div>
