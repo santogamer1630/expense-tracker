@@ -59,7 +59,6 @@ export function registerAccount(input: {
   email: string;
   password: string;
   referredBy?: string;
-  website?: string;
 }) {
   return postAuth<{ requiresVerification?: boolean }>('register', input);
 }
@@ -72,8 +71,8 @@ export function resendVerificationEmail(email: string) {
   return postAuth('resend-verification', { email });
 }
 
-export function loginWithCredentials(email: string, password: string, website?: string) {
-  return postAuth<{ user?: AuthUser }>('login', { email, password, ...(website ? { website } : {}) });
+export function loginWithCredentials(email: string, password: string) {
+  return postAuth<{ user?: AuthUser }>('login', { email, password });
 }
 
 export function requestPasswordReset(email: string) {

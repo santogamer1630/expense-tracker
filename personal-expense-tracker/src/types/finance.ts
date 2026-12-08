@@ -5,6 +5,7 @@ export interface Account {
   name: string;
   type: AccountType;
   balance: number;
+  openingBalance?: number;
   institution?: string;
   last4?: string;
   color: string;

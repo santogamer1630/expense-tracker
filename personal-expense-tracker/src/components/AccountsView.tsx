@@ -15,7 +15,7 @@ import {
 } from 'lucide-react';
 import { useFinance } from '../context/FinanceContext';
 import type { AccountType, TransactionType } from '../types/finance';
-import { computeBalances } from '../utils/financeEngine';
+import { computeBalances, getAccountOpeningBalance } from '../utils/financeEngine';
 import { formatCurrency } from '../utils/formatters';
 
 function AccountIcon({ type }: { type: AccountType }) {
@@ -35,7 +35,7 @@ function AccountIcon({ type }: { type: AccountType }) {
 }
 
 export function AccountsView({ onQuickAdd }: { onQuickAdd: (type: TransactionType) => void }) {
-  const { state, addAccount, updateAccount, deleteAccount, reconcileAccount } = useFinance();
+  const { state, addAccount, updateAccount, deleteAccount, setAccountOpeningBalance, reconcileAccount } = useFinance();
   const { currency, privacyMode } = state.settings;
   const balances = computeBalances(state.accounts);
 
@@ -49,6 +49,8 @@ export function AccountsView({ onQuickAdd }: { onQuickAdd: (type: TransactionTyp
 
   const [reconcileId, setReconcileId] = useState<string | null>(null);
   const [actualBal, setActualBal] = useState('');
+  const [openingId, setOpeningId] = useState<string | null>(null);
+  const [openingInput, setOpeningInput] = useState('');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -66,10 +68,12 @@ export function AccountsView({ onQuickAdd }: { onQuickAdd: (type: TransactionTyp
       investment: '#8b5cf6',
       wallet: '#ec4899',
     };
+    const starting = parseFloat(balance) || 0;
     addAccount({
       name: name.trim(),
       type,
-      balance: parseFloat(balance) || 0,
+      balance: starting,
+      openingBalance: starting,
       institution: institution.trim() || undefined,
       last4: last4.trim() || undefined,
       color: palette[type],
@@ -80,6 +84,14 @@ export function AccountsView({ onQuickAdd }: { onQuickAdd: (type: TransactionTyp
     setInstitution('');
     setLast4('');
     setShowAdd(false);
+  };
+
+  const handleSaveOpeningBalance = (accountId: string) => {
+    const val = parseFloat(openingInput);
+    if (Number.isNaN(val)) return;
+    setAccountOpeningBalance(accountId, val);
+    setOpeningId(null);
+    setOpeningInput('');
   };
 
   const handleReconcile = (accountId: string) => {
@@ -196,7 +208,7 @@ export function AccountsView({ onQuickAdd }: { onQuickAdd: (type: TransactionTyp
             <input
               type="number"
               step="0.01"
-              placeholder="Opening Balance"
+              placeholder="Already Having / Starting Balance"
               value={balance}
               onChange={(e) => setBalance(e.target.value)}
               className="px-3 py-2 text-sm rounded-xl bg-black border border-zinc-800 text-white"
@@ -252,8 +264,10 @@ export function AccountsView({ onQuickAdd }: { onQuickAdd: (type: TransactionTyp
             (t) => t.accountId === acc.id || t.toAccountId === acc.id
           ).length;
           const isReconciling = reconcileId === acc.id;
+          const isEditingOpening = openingId === acc.id;
           const isConfirmingDel = confirmDeleteId === acc.id;
           const isEditing = editingId === acc.id;
+          const openingAmt = getAccountOpeningBalance(acc, state.transactions);
 
           return (
             <div
@@ -340,11 +354,50 @@ export function AccountsView({ onQuickAdd }: { onQuickAdd: (type: TransactionTyp
                   >
                     {formatCurrency(acc.balance, currency, privacyMode)}
                   </div>
+                  <div className="text-[11px] text-zinc-400 mt-1">
+                    Already having (before entries):{' '}
+                    <span className="text-zinc-200 font-medium">
+                      {formatCurrency(openingAmt, currency, privacyMode)}
+                    </span>
+                  </div>
                 </div>
               </div>
 
               <div className="mt-4 pt-3 border-t border-zinc-800/80 space-y-2">
-                {isReconciling ? (
+                {isEditingOpening ? (
+                  <div className="space-y-1.5">
+                    <div className="text-[11px] text-zinc-300 font-medium">
+                      Set Already Having Balance (keeps all entries intact):
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="number"
+                        step="0.01"
+                        placeholder="Already having amount"
+                        value={openingInput}
+                        onChange={(e) => setOpeningInput(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') handleSaveOpeningBalance(acc.id);
+                          if (e.key === 'Escape') setOpeningId(null);
+                        }}
+                        className="flex-1 px-2.5 py-1.5 text-xs rounded-lg bg-black border border-zinc-700 text-white"
+                        autoFocus
+                      />
+                      <button
+                        onClick={() => handleSaveOpeningBalance(acc.id)}
+                        className="px-2.5 py-1.5 rounded-lg bg-zinc-200 text-black text-xs font-bold"
+                      >
+                        Save
+                      </button>
+                      <button
+                        onClick={() => setOpeningId(null)}
+                        className="p-1.5 rounded-lg bg-zinc-900 text-zinc-400"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                ) : isReconciling ? (
                   <div className="flex items-center gap-2">
                     <input
                       type="number"
@@ -386,7 +439,18 @@ export function AccountsView({ onQuickAdd }: { onQuickAdd: (type: TransactionTyp
                 ) : (
                   <div className="flex items-center justify-between text-xs text-zinc-400">
                     <span>{txCount} entries</span>
-                    <div className="flex items-center gap-2.5">
+                    <div className="flex flex-wrap items-center gap-2.5">
+                      <button
+                        onClick={() => {
+                          setOpeningId(acc.id);
+                          setOpeningInput(String(openingAmt));
+                          setReconcileId(null);
+                        }}
+                        className="flex items-center gap-1 text-emerald-300 hover:text-emerald-200 font-medium"
+                        title="Add or change already-existing balance before transactions"
+                      >
+                        <Plus className="w-3.5 h-3.5" /> Already Having
+                      </button>
                       <button
                         onClick={() => startRename(acc.id, acc.name, acc.institution)}
                         className="flex items-center gap-1 text-zinc-300 hover:text-white font-medium"
@@ -398,6 +462,7 @@ export function AccountsView({ onQuickAdd }: { onQuickAdd: (type: TransactionTyp
                         onClick={() => {
                           setReconcileId(acc.id);
                           setActualBal(String(acc.balance));
+                          setOpeningId(null);
                         }}
                         className="flex items-center gap-1 text-zinc-200 hover:text-white font-medium"
                       >

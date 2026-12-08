@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { ArrowDownLeft, ArrowLeftRight, ArrowUpRight, Plus, Scale, Trash2, Wallet } from 'lucide-react';
+import { ArrowDownLeft, ArrowLeftRight, ArrowUpRight, Check, Edit3, Plus, Scale, Trash2, Wallet, X } from 'lucide-react';
 import { useFinance } from '../context/FinanceContext';
 import type { Transaction, TransactionType } from '../types/finance';
 import {
@@ -7,6 +7,7 @@ import {
   computeBalancesAsOf,
   computeMonthStats,
   computeSafeToSpend,
+  getAccountOpeningBalance,
 } from '../utils/financeEngine';
 import { formatCurrency, formatDateLabel, getCurrentMonthKey, toISODate } from '../utils/formatters';
 
@@ -49,7 +50,7 @@ export function CreditDebitBalanceView({
   onQuickAdd: (type: TransactionType, accountId?: string) => void;
   onEditTx: (tx: Transaction) => void;
 }) {
-  const { state, deleteTransaction } = useFinance();
+  const { state, deleteTransaction, setAccountOpeningBalance } = useFinance();
   const { currency, privacyMode } = state.settings;
   const currentKey = getCurrentMonthKey();
 
@@ -59,6 +60,8 @@ export function CreditDebitBalanceView({
     () => state.accounts[0]?.id || 'ALL_SEPARATED'
   );
   const [creditCategoryFilter, setCreditCategoryFilter] = useState<string>('ALL');
+  const [editingOpening, setEditingOpening] = useState(false);
+  const [openingInput, setOpeningInput] = useState('');
   const [mobileSection, setMobileSection] = useState<'credit' | 'debit' | 'balance'>('credit');
 
   const activeAccount =
@@ -446,33 +449,99 @@ export function CreditDebitBalanceView({
           </div>
 
           {activeRow ? (
-            <div className="grid grid-cols-2 gap-2 mb-4">
+            <div className="space-y-2 mb-4">
               <div className="p-2.5 rounded-xl bg-black border border-zinc-800">
-                <div className="text-[11px] text-zinc-400">Account Credit</div>
-                <div className="text-sm font-bold text-emerald-400">
-                  +{formatCurrency(activeRow.metrics.totalCredit, currency, privacyMode)}
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] text-zinc-400">Already Having Balance (before entries)</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const rawAcc = accMap.get(activeRow.account.id);
+                      const opening = rawAcc ? getAccountOpeningBalance(rawAcc, state.transactions) : 0;
+                      setOpeningInput(String(opening));
+                      setEditingOpening(!editingOpening);
+                    }}
+                    className="text-[11px] text-emerald-300 hover:text-emerald-200 flex items-center gap-1 font-medium"
+                  >
+                    <Edit3 className="w-3 h-3" /> Edit
+                  </button>
                 </div>
+                {!editingOpening ? (
+                  <div className="text-sm font-bold text-white mt-0.5">
+                    {formatCurrency(
+                      (() => {
+                        const rawAcc = accMap.get(activeRow.account.id);
+                        return rawAcc ? getAccountOpeningBalance(rawAcc, state.transactions) : 0;
+                      })(),
+                      currency,
+                      privacyMode
+                    )}
+                  </div>
+                ) : (
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      const val = parseFloat(openingInput);
+                      if (Number.isFinite(val)) {
+                        setAccountOpeningBalance(activeRow.account.id, val);
+                        setEditingOpening(false);
+                      }
+                    }}
+                    className="flex items-center gap-1.5 mt-1.5"
+                  >
+                    <input
+                      type="number"
+                      step="0.01"
+                      value={openingInput}
+                      onChange={(e) => setOpeningInput(e.target.value)}
+                      className="flex-1 px-2 py-1 rounded-lg bg-zinc-950 border border-zinc-700 text-xs text-white font-bold"
+                      autoFocus
+                    />
+                    <button
+                      type="submit"
+                      className="px-2 py-1 rounded-lg bg-zinc-200 text-black text-[11px] font-bold flex items-center gap-0.5"
+                    >
+                      <Check className="w-3 h-3" /> Save
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setEditingOpening(false)}
+                      className="p-1 rounded-lg bg-zinc-900 text-zinc-400"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  </form>
+                )}
               </div>
-              <div className="p-2.5 rounded-xl bg-black border border-zinc-800">
-                <div className="text-[11px] text-zinc-400">Account Debit</div>
-                <div className="text-sm font-bold text-rose-400">
-                  -{formatCurrency(activeRow.metrics.totalDebit, currency, privacyMode)}
+
+              <div className="grid grid-cols-2 gap-2">
+                <div className="p-2.5 rounded-xl bg-black border border-zinc-800">
+                  <div className="text-[11px] text-zinc-400">Account Credit</div>
+                  <div className="text-sm font-bold text-emerald-400">
+                    +{formatCurrency(activeRow.metrics.totalCredit, currency, privacyMode)}
+                  </div>
                 </div>
-              </div>
-              <div className="p-2.5 rounded-xl bg-black border border-zinc-800">
-                <div className="text-[11px] text-zinc-400">Account Net ({periodLabel})</div>
-                <div
-                  className={`text-sm font-bold ${
-                    activeRow.metrics.netChange >= 0 ? 'text-emerald-400' : 'text-rose-400'
-                  }`}
-                >
-                  {formatCurrency(activeRow.metrics.netChange, currency, privacyMode, { showSign: true })}
+                <div className="p-2.5 rounded-xl bg-black border border-zinc-800">
+                  <div className="text-[11px] text-zinc-400">Account Debit</div>
+                  <div className="text-sm font-bold text-rose-400">
+                    -{formatCurrency(activeRow.metrics.totalDebit, currency, privacyMode)}
+                  </div>
                 </div>
-              </div>
-              <div className="p-2.5 rounded-xl bg-black border border-zinc-800">
-                <div className="text-[11px] text-zinc-400">Safe Balance</div>
-                <div className="text-sm font-bold text-zinc-200">
-                  {formatCurrency(activeRow.safeBalance, currency, privacyMode)}
+                <div className="p-2.5 rounded-xl bg-black border border-zinc-800">
+                  <div className="text-[11px] text-zinc-400">Account Net ({periodLabel})</div>
+                  <div
+                    className={`text-sm font-bold ${
+                      activeRow.metrics.netChange >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                    }`}
+                  >
+                    {formatCurrency(activeRow.metrics.netChange, currency, privacyMode, { showSign: true })}
+                  </div>
+                </div>
+                <div className="p-2.5 rounded-xl bg-black border border-zinc-800">
+                  <div className="text-[11px] text-zinc-400">Safe Balance</div>
+                  <div className="text-sm font-bold text-zinc-200">
+                    {formatCurrency(activeRow.safeBalance, currency, privacyMode)}
+                  </div>
                 </div>
               </div>
             </div>

@@ -371,6 +371,28 @@ export function computeAccountPeriodMetrics(
   };
 }
 
+export function computeAccountAllTimeDelta(transactions: Transaction[], accountId: string): number {
+  let delta = 0;
+  for (const tx of transactions) {
+    if (tx.type === 'credit' && tx.accountId === accountId) {
+      delta += tx.amount;
+    } else if (tx.type === 'debit' && tx.accountId === accountId) {
+      delta -= tx.amount;
+    } else if (tx.type === 'transfer') {
+      if (tx.accountId === accountId) delta -= tx.amount;
+      if (tx.toAccountId === accountId) delta += tx.amount;
+    }
+  }
+  return delta;
+}
+
+export function getAccountOpeningBalance(account: Account, transactions: Transaction[]): number {
+  if (typeof account.openingBalance === 'number' && Number.isFinite(account.openingBalance)) {
+    return account.openingBalance;
+  }
+  return account.balance - computeAccountAllTimeDelta(transactions, account.id);
+}
+
 export function computeMonthlySeries(state: FinanceState, monthCount = 6): MonthlySummary[] {
   const now = new Date();
   const keys: string[] = [];

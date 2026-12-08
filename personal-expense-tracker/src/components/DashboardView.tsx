@@ -26,6 +26,7 @@ import {
   computeRunway,
   computeSafeToSpend,
   generateCfoInsights,
+  getAccountOpeningBalance,
 } from '../utils/financeEngine';
 import { formatCurrency, formatDateLabel, getCurrentMonthKey } from '../utils/formatters';
 
@@ -36,7 +37,7 @@ interface DashboardViewProps {
 }
 
 export function DashboardView({ onNavigate, onQuickAdd, onEditTx }: DashboardViewProps) {
-  const { state, updateSettings, reconcileAccount } = useFinance();
+  const { state, updateSettings, setAccountOpeningBalance } = useFinance();
   const { currency, privacyMode } = state.settings;
 
   const [editingBalance, setEditingBalance] = useState(false);
@@ -107,13 +108,16 @@ export function DashboardView({ onNavigate, onQuickAdd, onEditTx }: DashboardVie
   );
 
   const quickAccountArg = selectedAccount ? selectedAccount.id : undefined;
+  const selectedOpeningBalance = selectedAccount
+    ? getAccountOpeningBalance(selectedAccount, state.transactions)
+    : 0;
 
   const handleSaveInlineBalance = (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedAccount) return;
     const val = parseFloat(balanceInput);
     if (!Number.isFinite(val)) return;
-    reconcileAccount(selectedAccount.id, val);
+    setAccountOpeningBalance(selectedAccount.id, val);
     setEditingBalance(false);
   };
 
@@ -199,11 +203,11 @@ export function DashboardView({ onNavigate, onQuickAdd, onEditTx }: DashboardVie
               <button
                 type="button"
                 onClick={() => {
-                  setBalanceInput(String(selectedAccount.balance));
+                  setBalanceInput(String(selectedOpeningBalance));
                   setEditingBalance(!editingBalance);
                 }}
                 className="p-1 rounded-lg bg-zinc-900 hover:bg-zinc-800 text-zinc-300 shrink-0"
-                title="Change this account's balance"
+                title="Set already having / starting balance"
               >
                 <Edit3 className="w-3.5 h-3.5" />
               </button>
@@ -224,17 +228,21 @@ export function DashboardView({ onNavigate, onQuickAdd, onEditTx }: DashboardVie
               </div>
               <div className="text-[11px] text-zinc-400 mt-1 truncate">
                 {selectedAccount
-                  ? `${selectedAccount.type.toUpperCase()} • Tap pencil to adjust`
+                  ? `Already having: ${formatCurrency(selectedOpeningBalance, currency, privacyMode)}`
                   : `Invested: ${formatCurrency(balances.investments, currency, privacyMode, { compact: true })}`}
               </div>
             </>
           ) : (
             <form onSubmit={handleSaveInlineBalance} className="space-y-1.5">
+              <div className="text-[10px] text-zinc-400 font-medium">
+                Already Having Balance (before entries):
+              </div>
               <input
                 type="number"
                 step="0.01"
                 value={balanceInput}
                 onChange={(e) => setBalanceInput(e.target.value)}
+                placeholder="Enter starting amount"
                 className="w-full px-2.5 py-1.5 rounded-lg bg-black border border-zinc-600 text-sm text-white font-bold"
                 autoFocus
               />
@@ -243,7 +251,7 @@ export function DashboardView({ onNavigate, onQuickAdd, onEditTx }: DashboardVie
                   type="submit"
                   className="flex-1 py-1 rounded-lg bg-zinc-200 hover:bg-white text-black text-[11px] font-bold flex items-center justify-center gap-1"
                 >
-                  <Check className="w-3 h-3" /> Update
+                  <Check className="w-3 h-3" /> Save
                 </button>
                 <button
                   type="button"

@@ -21,7 +21,7 @@ import {
   type AuthEnvStatus,
   type AuthUser,
 } from '../utils/authClient';
-import { getNextDueDate } from '../utils/financeEngine';
+import { computeAccountAllTimeDelta, getNextDueDate } from '../utils/financeEngine';
 import { generateId, toISODate } from '../utils/formatters';
 import {
   clearUserBrowserCache,
@@ -78,6 +78,7 @@ interface FinanceContextValue {
   addAccount: (acc: Omit<Account, 'id' | 'updatedAt'>) => void;
   updateAccount: (accountId: string, patch: Partial<Account>) => void;
   deleteAccount: (accountId: string) => void;
+  setAccountOpeningBalance: (accountId: string, openingBalance: number) => void;
   reconcileAccount: (accountId: string, actualBalance: number) => void;
   addCategory: (cat: Omit<Category, 'id'>) => void;
   updateCategory: (id: string, patch: Partial<Category>) => void;
@@ -470,6 +471,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
   const addAccount = (acc: Omit<Account, 'id' | 'updatedAt'>) => {
     const newAcc: Account = {
       ...acc,
+      openingBalance: acc.openingBalance ?? acc.balance,
       id: generateId('acc'),
       updatedAt: toISODate(new Date()),
     };
@@ -495,6 +497,27 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
           (t) => t.accountId !== accountId && t.toAccountId !== accountId
         ),
         recurring: prev.recurring.filter((r) => r.accountId !== accountId),
+      };
+    });
+  };
+
+  const setAccountOpeningBalance = (accountId: string, openingBalance: number) => {
+    if (!Number.isFinite(openingBalance)) return;
+    setState((prev) => {
+      const netDelta = computeAccountAllTimeDelta(prev.transactions, accountId);
+      const nextBalance = openingBalance + netDelta;
+      return {
+        ...prev,
+        accounts: prev.accounts.map((a) =>
+          a.id === accountId
+            ? {
+                ...a,
+                openingBalance,
+                balance: nextBalance,
+                updatedAt: toISODate(new Date()),
+              }
+            : a
+        ),
       };
     });
   };
@@ -891,6 +914,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
         addAccount,
         updateAccount,
         deleteAccount,
+        setAccountOpeningBalance,
         reconcileAccount,
         addCategory,
         updateCategory,
