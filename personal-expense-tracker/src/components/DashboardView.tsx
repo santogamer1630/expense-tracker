@@ -43,10 +43,12 @@ export function DashboardView({ onNavigate, onQuickAdd, onEditTx }: DashboardVie
   const [balanceInput, setBalanceInput] = useState('');
 
   const selectedAccountId =
-    state.settings.selectedDashboardAccountId &&
-    state.accounts.some((a) => a.id === state.settings.selectedDashboardAccountId)
-      ? state.settings.selectedDashboardAccountId
-      : 'ALL';
+    state.settings.selectedDashboardAccountId === 'ALL'
+      ? 'ALL'
+      : state.settings.selectedDashboardAccountId &&
+          state.accounts.some((a) => a.id === state.settings.selectedDashboardAccountId)
+        ? state.settings.selectedDashboardAccountId
+        : state.accounts[0]?.id || 'ALL';
 
   const selectedAccount =
     selectedAccountId === 'ALL' ? null : state.accounts.find((a) => a.id === selectedAccountId) || null;
@@ -176,65 +178,23 @@ export function DashboardView({ onNavigate, onQuickAdd, onEditTx }: DashboardVie
         </div>
       </div>
 
-      {/* Account Balance Switcher Bar */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 bg-zinc-950/80 border border-zinc-800 rounded-2xl p-3 sm:px-4">
-        <div className="flex items-center gap-2 flex-wrap">
-          <span className="text-[11px] uppercase tracking-wider text-zinc-400 font-semibold mr-1">
-            Balance View:
-          </span>
-          <button
-            type="button"
-            onClick={() => setSelectedAccount('ALL')}
-            className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition ${
-              selectedAccountId === 'ALL'
-                ? 'bg-zinc-200 text-black font-bold'
-                : 'bg-black border border-zinc-800 text-zinc-300 hover:border-zinc-600'
-            }`}
-          >
-            All Accounts Combined
-          </button>
-          {state.accounts.map((acc) => {
-            const active = selectedAccountId === acc.id;
-            return (
-              <button
-                key={acc.id}
-                type="button"
-                onClick={() => setSelectedAccount(acc.id)}
-                className={`px-3 py-1.5 rounded-xl text-xs font-medium flex items-center gap-1.5 transition ${
-                  active
-                    ? 'bg-zinc-200 text-black font-bold'
-                    : 'bg-black border border-zinc-800 text-zinc-300 hover:border-zinc-600'
-                }`}
-              >
-                <span className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: acc.color }} />
-                <span>{acc.name}</span>
-              </button>
-            );
-          })}
-        </div>
-
-        <select
-          aria-label="Switch dashboard account balance"
-          value={selectedAccountId}
-          onChange={(e) => setSelectedAccount(e.target.value)}
-          className="px-3 py-1.5 rounded-xl bg-black border border-zinc-700 text-xs text-white shrink-0"
-        >
-          <option value="ALL">All Accounts Combined</option>
-          {state.accounts.map((acc) => (
-            <option key={acc.id} value={acc.id}>
-              {acc.name} ({formatCurrency(acc.balance, currency, privacyMode)})
-            </option>
-          ))}
-        </select>
-      </div>
-
       {/* Executive Summary Cards */}
       <div className="grid grid-cols-2 lg:grid-cols-5 gap-3 sm:gap-4">
         <div className="col-span-2 lg:col-span-1 rounded-2xl bg-zinc-950/90 border border-zinc-800 hover:border-zinc-500/40 p-4 transition">
-          <div className="flex items-center justify-between text-xs text-zinc-400 mb-2 gap-1">
-            <span className="truncate font-medium">
-              {selectedAccount ? `${selectedAccount.name}` : 'Total Balance'}
-            </span>
+          <div className="flex items-center justify-between text-xs text-zinc-400 mb-2 gap-1.5">
+            <select
+              aria-label="Select account balance on dashboard"
+              value={selectedAccountId}
+              onChange={(e) => setSelectedAccount(e.target.value)}
+              className="min-w-0 flex-1 px-2 py-1 rounded-lg bg-black border border-zinc-800 hover:border-zinc-600 text-[11px] font-semibold text-zinc-200 truncate focus:outline-none"
+            >
+              {state.accounts.map((acc) => (
+                <option key={acc.id} value={acc.id}>
+                  {acc.name}
+                </option>
+              ))}
+              <option value="ALL">All Accounts (Combined)</option>
+            </select>
             {selectedAccount ? (
               <button
                 type="button"
@@ -242,7 +202,7 @@ export function DashboardView({ onNavigate, onQuickAdd, onEditTx }: DashboardVie
                   setBalanceInput(String(selectedAccount.balance));
                   setEditingBalance(!editingBalance);
                 }}
-                className="p-1 rounded-lg bg-zinc-900 hover:bg-zinc-800 text-zinc-300"
+                className="p-1 rounded-lg bg-zinc-900 hover:bg-zinc-800 text-zinc-300 shrink-0"
                 title="Change this account's balance"
               >
                 <Edit3 className="w-3.5 h-3.5" />
@@ -408,7 +368,7 @@ export function DashboardView({ onNavigate, onQuickAdd, onEditTx }: DashboardVie
             return (
               <div
                 key={acc.id}
-                onClick={() => setSelectedAccount(isSelected ? 'ALL' : acc.id)}
+                onClick={() => setSelectedAccount(acc.id)}
                 className={`rounded-xl p-3.5 cursor-pointer transition border ${
                   isSelected
                     ? 'bg-zinc-900 border-zinc-300 ring-1 ring-zinc-300/40'
