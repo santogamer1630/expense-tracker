@@ -83,6 +83,25 @@ export interface IOURecord {
   createdAt: string;
 }
 
+export type WishlistPriority = 'high' | 'medium' | 'low';
+export type WishlistStatus = 'planning' | 'saving' | 'ready' | 'purchased';
+
+export interface WishlistItem {
+  id: string;
+  name: string;
+  category: string;
+  estimatedPrice: number;
+  savedAmount: number;
+  targetDate: string;
+  priority: WishlistPriority;
+  accountId: string;
+  status: WishlistStatus;
+  url?: string;
+  notes?: string;
+  purchasedAt?: string;
+  createdAt: string;
+}
+
 export interface MerchantRule {
   id: string;
   pattern: string;
@@ -114,6 +133,7 @@ export interface AppSettings {
   monthlySavingsTarget: number;
   lowRunwayAlertMonths: number;
   defaultDebitAccountId: string;
+  selectedDashboardAccountId?: string;
   autoLearnMerchantRules: boolean;
 }
 
@@ -124,6 +144,7 @@ export interface FinanceState {
   recurring: RecurringRule[];
   goals: Goal[];
   ious: IOURecord[];
+  wishlist?: WishlistItem[];
   merchantRules: MerchantRule[];
   settings: AppSettings;
   lastModified?: string;
@@ -165,4 +186,5 @@ export type NavTab =
   | 'forecasting'
   | 'cfo'
   | 'scanner'
-  | 'goals';
+  | 'goals'
+  | 'wishlist';

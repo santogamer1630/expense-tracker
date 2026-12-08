@@ -313,6 +313,64 @@ export function computeMonthStats(transactions: Transaction[], monthKey = getCur
   return { credit, debit, transfer, netSavings, savingsRate, count: monthTx.length };
 }
 
+export interface AccountPeriodMetrics {
+  accountId: string;
+  directCredit: number;
+  transferIn: number;
+  totalCredit: number;
+  directDebit: number;
+  transferOut: number;
+  totalDebit: number;
+  netChange: number;
+  credits: Transaction[];
+  debits: Transaction[];
+  transfers: Transaction[];
+  allTxs: Transaction[];
+}
+
+export function computeAccountPeriodMetrics(
+  transactions: Transaction[],
+  accountId: string,
+  periodPrefix = ''
+): AccountPeriodMetrics {
+  const periodTxs = periodPrefix
+    ? transactions.filter((t) => t.date.startsWith(periodPrefix))
+    : transactions.filter((t) => t.date >= '2020-01-01' && t.date <= '2030-12-31');
+
+  const credits = periodTxs.filter((t) => t.type === 'credit' && t.accountId === accountId);
+  const debits = periodTxs.filter((t) => t.type === 'debit' && t.accountId === accountId);
+  const transfers = periodTxs.filter(
+    (t) => t.type === 'transfer' && (t.accountId === accountId || t.toAccountId === accountId)
+  );
+  const allTxs = periodTxs.filter(
+    (t) => t.accountId === accountId || (t.type === 'transfer' && t.toAccountId === accountId)
+  );
+
+  const directCredit = credits.reduce((s, t) => s + t.amount, 0);
+  const transferIn = transfers
+    .filter((t) => t.toAccountId === accountId)
+    .reduce((s, t) => s + t.amount, 0);
+  const directDebit = debits.reduce((s, t) => s + t.amount, 0);
+  const transferOut = transfers
+    .filter((t) => t.accountId === accountId)
+    .reduce((s, t) => s + t.amount, 0);
+
+  return {
+    accountId,
+    directCredit,
+    transferIn,
+    totalCredit: directCredit + transferIn,
+    directDebit,
+    transferOut,
+    totalDebit: directDebit + transferOut,
+    netChange: directCredit + transferIn - (directDebit + transferOut),
+    credits,
+    debits,
+    transfers,
+    allTxs,
+  };
+}
+
 export function computeMonthlySeries(state: FinanceState, monthCount = 6): MonthlySummary[] {
   const now = new Date();
   const keys: string[] = [];

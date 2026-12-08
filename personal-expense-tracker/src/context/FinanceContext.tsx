@@ -10,6 +10,7 @@ import type {
   MerchantRule,
   RecurringRule,
   Transaction,
+  WishlistItem,
 } from '../types/finance';
 import {
   changeAccountPassword,
@@ -92,6 +93,11 @@ interface FinanceContextValue {
   addIOU: (iou: Omit<IOURecord, 'id' | 'createdAt' | 'settled'>) => void;
   settleIOU: (id: string, recordAsTransaction: boolean) => void;
   deleteIOU: (id: string) => void;
+  addWishlistItem: (item: Omit<WishlistItem, 'id' | 'createdAt'>) => void;
+  updateWishlistItem: (id: string, patch: Partial<WishlistItem>) => void;
+  contributeWishlist: (id: string, amount: number) => void;
+  purchaseWishlistItem: (id: string, actualPrice?: number, accountId?: string) => void;
+  deleteWishlistItem: (id: string) => void;
   learnMerchantRule: (pattern: string, categoryId: string, preferredAccountId?: string) => void;
   updateSettings: (patch: Partial<AppSettings>) => void;
   loadDemoData: () => void;
@@ -128,11 +134,22 @@ function applyTxToAccounts(
 }
 
 function normalizeLoadedState(raw: FinanceState | null, user: AuthUser): FinanceState {
-  const base = raw || createEmptyState();
+  const defaults = createEmptyState();
+  const base = raw || defaults;
   const cleanSettings = { ...(base.settings as unknown as Record<string, unknown>) };
   delete cleanSettings.geminiApiKey;
+
+  const existingCategories = Array.isArray(base.categories) ? base.categories : defaults.categories;
+  const existingCatIds = new Set(existingCategories.map((c) => c.id));
+  const mergedCategories = [
+    ...existingCategories,
+    ...defaults.categories.filter((c) => !existingCatIds.has(c.id)),
+  ];
+
   return {
     ...base,
+    categories: mergedCategories,
+    wishlist: Array.isArray(base.wishlist) ? base.wishlist : [],
     settings: {
       ...(cleanSettings as unknown as FinanceState['settings']),
       lowRunwayAlertMonths: base.settings.lowRunwayAlertMonths ?? 3,
@@ -682,6 +699,126 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
     setState((prev) => ({ ...prev, ious: prev.ious.filter((x) => x.id !== id) }));
   };
 
+  const addWishlistItem = (item: Omit<WishlistItem, 'id' | 'createdAt'>) => {
+    const cleanPrice = Number.isFinite(item.estimatedPrice) ? Math.max(0, item.estimatedPrice) : 0;
+    const cleanSaved = Number.isFinite(item.savedAmount) ? Math.max(0, item.savedAmount) : 0;
+    const derivedStatus =
+      item.status === 'purchased'
+        ? 'purchased'
+        : cleanSaved >= cleanPrice && cleanPrice > 0
+          ? 'ready'
+          : cleanSaved > 0
+            ? 'saving'
+            : item.status || 'planning';
+    const nextItem: WishlistItem = {
+      ...item,
+      id: generateId('wish'),
+      name: item.name.trim().slice(0, 80),
+      category: item.category.trim().slice(0, 40) || 'Other',
+      estimatedPrice: cleanPrice,
+      savedAmount: cleanSaved,
+      status: derivedStatus,
+      createdAt: toISODate(new Date()),
+    };
+    setState((prev) => ({
+      ...prev,
+      wishlist: [nextItem, ...(prev.wishlist || [])],
+    }));
+  };
+
+  const updateWishlistItem = (id: string, patch: Partial<WishlistItem>) => {
+    setState((prev) => ({
+      ...prev,
+      wishlist: (prev.wishlist || []).map((w) => {
+        if (w.id !== id) return w;
+        const merged = { ...w, ...patch };
+        if (merged.status !== 'purchased') {
+          if (merged.savedAmount >= merged.estimatedPrice && merged.estimatedPrice > 0) {
+            merged.status = 'ready';
+          } else if (merged.savedAmount > 0) {
+            merged.status = 'saving';
+          } else {
+            merged.status = 'planning';
+          }
+        }
+        return merged;
+      }),
+    }));
+  };
+
+  const contributeWishlist = (id: string, amount: number) => {
+    if (!Number.isFinite(amount) || amount <= 0) return;
+    setState((prev) => ({
+      ...prev,
+      wishlist: (prev.wishlist || []).map((w) => {
+        if (w.id !== id || w.status === 'purchased') return w;
+        const nextSaved = Math.max(0, w.savedAmount + amount);
+        const nextStatus =
+          nextSaved >= w.estimatedPrice && w.estimatedPrice > 0 ? 'ready' : nextSaved > 0 ? 'saving' : w.status;
+        return { ...w, savedAmount: nextSaved, status: nextStatus };
+      }),
+    }));
+  };
+
+  const purchaseWishlistItem = (id: string, actualPrice?: number, overrideAccountId?: string) => {
+    setState((prev) => {
+      const target = (prev.wishlist || []).find((w) => w.id === id);
+      if (!target || target.status === 'purchased') return prev;
+      const spendAmount =
+        actualPrice && Number.isFinite(actualPrice) && actualPrice > 0 ? actualPrice : target.estimatedPrice;
+      const accId = overrideAccountId || target.accountId || prev.accounts[0]?.id || 'acc_gpay';
+      const debitCat =
+        prev.categories.find((c) => c.id === 'cat_shopping')?.id ||
+        prev.categories.find((c) => c.type === 'debit')?.id ||
+        'cat_shopping';
+
+      let nextAccounts = prev.accounts;
+      let nextTxs = prev.transactions;
+      if (spendAmount > 0) {
+        const tx: Transaction = {
+          id: generateId('tx'),
+          type: 'debit',
+          amount: spendAmount,
+          date: toISODate(new Date()),
+          time: new Date().toTimeString().slice(0, 5),
+          title: `Wishlist Purchased: ${target.name}`,
+          merchant: target.category,
+          categoryId: debitCat,
+          accountId: accId,
+          notes: target.notes || 'Purchased from Wishlist plan',
+          status: 'completed',
+          createdAt: new Date().toISOString(),
+        };
+        nextAccounts = applyTxToAccounts(prev.accounts, tx, false);
+        nextTxs = [tx, ...prev.transactions];
+      }
+
+      return {
+        ...prev,
+        accounts: nextAccounts,
+        transactions: nextTxs,
+        wishlist: (prev.wishlist || []).map((w) =>
+          w.id === id
+            ? {
+                ...w,
+                status: 'purchased',
+                estimatedPrice: spendAmount,
+                accountId: accId,
+                purchasedAt: toISODate(new Date()),
+              }
+            : w
+        ),
+      };
+    });
+  };
+
+  const deleteWishlistItem = (id: string) => {
+    setState((prev) => ({
+      ...prev,
+      wishlist: (prev.wishlist || []).filter((w) => w.id !== id),
+    }));
+  };
+
   const learnMerchantRule = (pattern: string, categoryId: string, preferredAccountId?: string) => {
     const clean = pattern.trim().toLowerCase();
     if (!clean) return;
@@ -769,6 +906,11 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
         addIOU,
         settleIOU,
         deleteIOU,
+        addWishlistItem,
+        updateWishlistItem,
+        contributeWishlist,
+        purchaseWishlistItem,
+        deleteWishlistItem,
         learnMerchantRule,
         updateSettings,
         loadDemoData,

@@ -9,6 +9,7 @@ import {
   FileSpreadsheet,
   Flame,
   HardDrive,
+  Heart,
   LayoutDashboard,
   ListOrdered,
   LogOut,
@@ -41,6 +42,7 @@ import { SettingsModal } from './components/SettingsModal';
 import { SpreadsheetView } from './components/SpreadsheetView';
 import { TransactionModal } from './components/TransactionModal';
 import { TransactionsView } from './components/TransactionsView';
+import { WishlistView } from './components/WishlistView';
 import { FinanceProvider, readUrlAuthParams, useFinance } from './context/FinanceContext';
 import type { NavTab, Transaction, TransactionType } from './types/finance';
 
@@ -57,6 +59,7 @@ const NAV_ITEMS: Array<{ id: NavTab; label: string; icon: React.ComponentType<{ 
   { id: 'cfo', label: 'AI CFO', icon: Bot },
   { id: 'scanner', label: 'Scan Bill / Screenshot', icon: Camera },
   { id: 'goals', label: 'Goals & IOUs', icon: Target },
+  { id: 'wishlist', label: 'Wishlist', icon: Heart },
 ];
 
 function AppShell() {
@@ -78,6 +81,7 @@ function AppShell() {
 
   const [txModalOpen, setTxModalOpen] = useState(false);
   const [txInitialType, setTxInitialType] = useState<TransactionType>('debit');
+  const [txInitialAccountId, setTxInitialAccountId] = useState<string | undefined>(undefined);
   const [editingTx, setEditingTx] = useState<Transaction | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [referOpen, setReferOpen] = useState(false);
@@ -110,15 +114,17 @@ function AppShell() {
     );
   }
 
-  const openQuickAdd = (type: TransactionType) => {
+  const openQuickAdd = (type: TransactionType, accountId?: string) => {
     setEditingTx(null);
     setTxInitialType(type);
+    setTxInitialAccountId(accountId);
     setTxModalOpen(true);
   };
 
   const openEditTx = (tx: Transaction) => {
     setEditingTx(tx);
     setTxInitialType(tx.type);
+    setTxInitialAccountId(tx.accountId);
     setTxModalOpen(true);
   };
 
@@ -370,6 +376,7 @@ function AppShell() {
           {activeTab === 'cfo' && <AiCfoView onOpenSettings={() => setSettingsOpen(true)} />}
           {activeTab === 'scanner' && <BillScannerView onSaved={() => handleNav('transactions')} />}
           {activeTab === 'goals' && <GoalsAndIousView />}
+          {activeTab === 'wishlist' && <WishlistView />}
         </main>
       </div>
 
@@ -405,10 +412,11 @@ function AppShell() {
       <RealtimeAiChatbot onOpenSettings={() => setSettingsOpen(true)} />
 
       <TransactionModal
-        key={`${txModalOpen}-${editingTx?.id || 'new'}-${txInitialType}`}
+        key={`${txModalOpen}-${editingTx?.id || 'new'}-${txInitialType}-${txInitialAccountId || 'default'}`}
         isOpen={txModalOpen}
         onClose={() => setTxModalOpen(false)}
         initialType={txInitialType}
+        initialAccountId={txInitialAccountId}
         editingTx={editingTx}
       />
 

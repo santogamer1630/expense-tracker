@@ -1,8 +1,9 @@
 import { useState } from 'react';
-import { ArrowDownLeft, ArrowLeftRight, ArrowUpRight, Plus, Scale, Trash2 } from 'lucide-react';
+import { ArrowDownLeft, ArrowLeftRight, ArrowUpRight, Plus, Scale, Trash2, Wallet } from 'lucide-react';
 import { useFinance } from '../context/FinanceContext';
 import type { Transaction, TransactionType } from '../types/finance';
 import {
+  computeAccountPeriodMetrics,
   computeBalancesAsOf,
   computeMonthStats,
   computeSafeToSpend,
@@ -45,7 +46,7 @@ export function CreditDebitBalanceView({
   onQuickAdd,
   onEditTx,
 }: {
-  onQuickAdd: (type: TransactionType) => void;
+  onQuickAdd: (type: TransactionType, accountId?: string) => void;
   onEditTx: (tx: Transaction) => void;
 }) {
   const { state, deleteTransaction } = useFinance();
@@ -54,7 +55,16 @@ export function CreditDebitBalanceView({
 
   const [selectedYear, setSelectedYear] = useState<string>(() => currentKey.slice(0, 4));
   const [selectedMonth, setSelectedMonth] = useState<string>(() => currentKey.slice(5, 7));
+  const [selectedAccountId, setSelectedAccountId] = useState<string>(
+    () => state.accounts[0]?.id || 'ALL_SEPARATED'
+  );
+  const [creditCategoryFilter, setCreditCategoryFilter] = useState<string>('ALL');
   const [mobileSection, setMobileSection] = useState<'credit' | 'debit' | 'balance'>('credit');
+
+  const activeAccount =
+    selectedAccountId !== 'ALL_SEPARATED'
+      ? state.accounts.find((a) => a.id === selectedAccountId) || state.accounts[0] || null
+      : null;
 
   const filterPrefix =
     selectedYear === 'ALL'
@@ -74,29 +84,77 @@ export function CreditDebitBalanceView({
   const periodEndDate = getPeriodEndDate(selectedYear, selectedMonth);
   const periodBalances = computeBalancesAsOf(state, periodEndDate);
   const safe = computeSafeToSpend(state);
-  const periodSafeToSpend = periodBalances.liquidCash - safe.upcomingBillsThisMonth;
+
+  const perAccountRows = periodBalances.accounts.map((acc) => {
+    const metrics = computeAccountPeriodMetrics(state.transactions, acc.id, filterPrefix);
+    const accBills = state.recurring
+      .filter(
+        (r) =>
+          r.active &&
+          r.type === 'debit' &&
+          r.accountId === acc.id &&
+          r.nextDueDate.startsWith(currentKey)
+      )
+      .reduce((s, r) => s + r.amount, 0);
+    return {
+      account: acc,
+      metrics,
+      upcomingBills: accBills,
+      safeBalance: acc.balance - accBills,
+    };
+  });
+
+  const activeRow = activeAccount
+    ? perAccountRows.find((r) => r.account.id === activeAccount.id) || null
+    : null;
 
   const periodTxs = filterPrefix
     ? state.transactions.filter((t) => t.date.startsWith(filterPrefix))
     : state.transactions.filter((t) => t.date >= '2020-01-01' && t.date <= '2030-12-31');
 
-  const credits = periodTxs.filter((t) => t.type === 'credit');
-  const debits = periodTxs.filter((t) => t.type === 'debit');
-  const transfers = periodTxs.filter((t) => t.type === 'transfer');
+  const baseCredits = activeRow ? activeRow.metrics.credits : periodTxs.filter((t) => t.type === 'credit');
+  const credits =
+    creditCategoryFilter === 'ALL'
+      ? baseCredits
+      : baseCredits.filter((t) => t.categoryId === creditCategoryFilter);
+  const debits = activeRow ? activeRow.metrics.debits : periodTxs.filter((t) => t.type === 'debit');
+  const transfers = activeRow
+    ? activeRow.metrics.transfers
+    : periodTxs.filter((t) => t.type === 'transfer');
 
+  const creditCategories = state.categories.filter((c) => c.type === 'credit' || c.type === 'both');
   const catMap = new Map(state.categories.map((c) => [c.id, c]));
   const accMap = new Map(state.accounts.map((a) => [a.id, a]));
+  const quickAccId = activeRow?.account.id;
+
+  const displayedCreditTotal = activeRow ? activeRow.metrics.totalCredit : periodStats.credit;
+  const displayedDebitTotal = activeRow ? activeRow.metrics.totalDebit : periodStats.debit;
+  const displayedBalanceTotal = activeRow ? activeRow.account.balance : periodBalances.totalBalance;
 
   return (
     <div className="space-y-5">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div>
-          <h2 className="text-xl font-bold text-white">Credit, Debit & Balance Ledger</h2>
+          <h2 className="text-xl font-bold text-white">Credit, Debit & Balance (Per Account)</h2>
           <p className="text-xs text-zinc-400">
-            Select any Year/Month (2020–2030) — Credits, Debits, and Balances all update for that period
+            Credits, Debits, and Balances are tracked separately for each account so balances stay isolated
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
+          <select
+            aria-label="Filter account"
+            value={activeRow ? activeRow.account.id : 'ALL_SEPARATED'}
+            onChange={(e) => setSelectedAccountId(e.target.value)}
+            className="px-3 py-2 rounded-xl bg-zinc-950 border border-zinc-700 text-sm text-white font-medium"
+          >
+            {state.accounts.map((acc) => (
+              <option key={acc.id} value={acc.id}>
+                {acc.name} (Separate Ledger)
+              </option>
+            ))}
+            <option value="ALL_SEPARATED">Compare All Accounts Separately</option>
+          </select>
+
           <select
             value={selectedYear}
             onChange={(e) => setSelectedYear(e.target.value)}
@@ -124,6 +182,46 @@ export function CreditDebitBalanceView({
             </select>
           )}
         </div>
+      </div>
+
+      {/* Separated Account Summary Strip (Never Lumped Together) */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 xl:grid-cols-5 gap-3">
+        {perAccountRows.map(({ account, metrics }) => {
+          const isSelected = activeRow?.account.id === account.id;
+          return (
+            <button
+              key={account.id}
+              type="button"
+              onClick={() => setSelectedAccountId(account.id)}
+              className={`text-left rounded-2xl p-3.5 border transition ${
+                isSelected
+                  ? 'bg-zinc-900 border-zinc-200 ring-1 ring-zinc-300/40'
+                  : 'bg-zinc-950/90 border-zinc-800 hover:border-zinc-600'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2 mb-1">
+                <span className="text-xs font-semibold text-white truncate flex items-center gap-1.5">
+                  <span className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: account.color }} />
+                  {account.name}
+                </span>
+                <span className="text-[10px] uppercase px-1.5 py-0.5 rounded bg-black text-zinc-400 border border-zinc-800">
+                  {account.type}
+                </span>
+              </div>
+              <div className={`text-lg font-bold ${account.balance < 0 ? 'text-rose-400' : 'text-white'}`}>
+                {formatCurrency(account.balance, currency, privacyMode)}
+              </div>
+              <div className="flex items-center justify-between text-[11px] mt-1.5 pt-1.5 border-t border-zinc-800/80">
+                <span className="text-emerald-400">
+                  +{formatCurrency(metrics.totalCredit, currency, privacyMode, { compact: true })}
+                </span>
+                <span className="text-rose-400">
+                  -{formatCurrency(metrics.totalDebit, currency, privacyMode, { compact: true })}
+                </span>
+              </div>
+            </button>
+          );
+        })}
       </div>
 
       {/* Mobile Tab Switcher */}
@@ -154,51 +252,85 @@ export function CreditDebitBalanceView({
                 <ArrowDownLeft className="w-4 h-4" />
               </div>
               <div>
-                <div className="text-xs text-zinc-400">Credit ({periodLabel})</div>
+                <div className="text-xs text-zinc-400">
+                  {activeRow ? `${activeRow.account.name} Credit` : 'Separated Credits'} ({periodLabel})
+                </div>
                 <div className="text-xl font-bold text-emerald-400">
-                  +{formatCurrency(periodStats.credit, currency, privacyMode)}
+                  +{formatCurrency(displayedCreditTotal, currency, privacyMode)}
                 </div>
               </div>
             </div>
             <button
-              onClick={() => onQuickAdd('credit')}
-              className="p-2 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300"
+              onClick={() => onQuickAdd('credit', quickAccId)}
+              className="flex items-center gap-1 px-2.5 py-2 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 text-xs font-semibold"
               title="Add Credit"
             >
-              <Plus className="w-4 h-4" />
+              <Plus className="w-3.5 h-3.5" /> Add Credit
             </button>
           </div>
 
-          <div className="text-xs text-zinc-400 mb-2">{credits.length} credit entries</div>
+          <div className="mb-2.5">
+            <select
+              aria-label="Filter credit category"
+              value={creditCategoryFilter}
+              onChange={(e) => setCreditCategoryFilter(e.target.value)}
+              className="w-full px-3 py-1.5 rounded-xl bg-black border border-zinc-800 text-xs text-zinc-200"
+            >
+              <option value="ALL">All Credit Categories ({creditCategories.length} available)</option>
+              {creditCategories.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.icon} {c.name}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="text-xs text-zinc-400 mb-2">
+            {credits.length} credit entries
+            {activeRow && activeRow.metrics.transferIn > 0 && (
+              <span className="text-zinc-300">
+                {' '}• +{formatCurrency(activeRow.metrics.transferIn, currency, privacyMode)} transfer in
+              </span>
+            )}
+          </div>
           <div className="space-y-2 flex-1 max-h-[420px] overflow-y-auto pr-1">
             {credits.length === 0 && (
-              <p className="text-xs text-zinc-500 py-6 text-center">No credits for {periodLabel}</p>
+              <p className="text-xs text-zinc-500 py-6 text-center">
+                No credits for {activeRow ? activeRow.account.name : 'all accounts'} in {periodLabel}
+              </p>
             )}
-            {credits.map((tx) => (
-              <div
-                key={tx.id}
-                className="p-3 rounded-xl bg-black/80 border border-zinc-800 hover:border-emerald-500/30 flex items-center justify-between gap-2"
-              >
-                <div onClick={() => onEditTx(tx)} className="min-w-0 flex-1 cursor-pointer">
-                  <div className="text-sm font-medium text-white truncate">{tx.title}</div>
-                  <div className="text-[11px] text-zinc-400">
-                    {formatDateLabel(tx.date)} • {accMap.get(tx.accountId)?.name}
+            {credits.map((tx) => {
+              const cat = catMap.get(tx.categoryId);
+              return (
+                <div
+                  key={tx.id}
+                  className="p-3 rounded-xl bg-black/80 border border-zinc-800 hover:border-emerald-500/30 flex items-center justify-between gap-2"
+                >
+                  <div onClick={() => onEditTx(tx)} className="min-w-0 flex-1 cursor-pointer">
+                    <div className="text-sm font-medium text-white truncate">
+                      {cat?.icon ? `${cat.icon} ` : ''}
+                      {tx.title}
+                    </div>
+                    <div className="text-[11px] text-zinc-400 truncate">
+                      {formatDateLabel(tx.date)} • {accMap.get(tx.accountId)?.name}
+                      {cat ? ` • ${cat.name}` : ''}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <span className="text-sm font-bold text-emerald-400">
+                      +{formatCurrency(tx.amount, currency, privacyMode)}
+                    </span>
+                    <button
+                      onClick={() => deleteTransaction(tx.id)}
+                      className="p-1.5 rounded-lg text-zinc-500 hover:text-rose-400 hover:bg-rose-500/10"
+                      title="Delete credit entry"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
                   </div>
                 </div>
-                <div className="flex items-center gap-1.5 shrink-0">
-                  <span className="text-sm font-bold text-emerald-400">
-                    +{formatCurrency(tx.amount, currency, privacyMode)}
-                  </span>
-                  <button
-                    onClick={() => deleteTransaction(tx.id)}
-                    className="p-1.5 rounded-lg text-zinc-500 hover:text-rose-400 hover:bg-rose-500/10"
-                    title="Delete credit entry"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         </div>
 
@@ -214,25 +346,36 @@ export function CreditDebitBalanceView({
                 <ArrowUpRight className="w-4 h-4" />
               </div>
               <div>
-                <div className="text-xs text-zinc-400">Debit ({periodLabel})</div>
+                <div className="text-xs text-zinc-400">
+                  {activeRow ? `${activeRow.account.name} Debit` : 'Separated Debits'} ({periodLabel})
+                </div>
                 <div className="text-xl font-bold text-rose-400">
-                  -{formatCurrency(periodStats.debit, currency, privacyMode)}
+                  -{formatCurrency(displayedDebitTotal, currency, privacyMode)}
                 </div>
               </div>
             </div>
             <button
-              onClick={() => onQuickAdd('debit')}
-              className="p-2 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 text-rose-300"
+              onClick={() => onQuickAdd('debit', quickAccId)}
+              className="flex items-center gap-1 px-2.5 py-2 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 text-xs font-semibold"
               title="Add Debit"
             >
-              <Plus className="w-4 h-4" />
+              <Plus className="w-3.5 h-3.5" /> Add Debit
             </button>
           </div>
 
-          <div className="text-xs text-zinc-400 mb-2">{debits.length} debit entries</div>
+          <div className="text-xs text-zinc-400 mb-2">
+            {debits.length} debit entries
+            {activeRow && activeRow.metrics.transferOut > 0 && (
+              <span className="text-zinc-300">
+                {' '}• -{formatCurrency(activeRow.metrics.transferOut, currency, privacyMode)} transfer out
+              </span>
+            )}
+          </div>
           <div className="space-y-2 flex-1 max-h-[420px] overflow-y-auto pr-1">
             {debits.length === 0 && (
-              <p className="text-xs text-zinc-500 py-6 text-center">No debits for {periodLabel}</p>
+              <p className="text-xs text-zinc-500 py-6 text-center">
+                No debits for {activeRow ? activeRow.account.name : 'all accounts'} in {periodLabel}
+              </p>
             )}
             {debits.map((tx) => {
               const cat = catMap.get(tx.categoryId);
@@ -267,7 +410,7 @@ export function CreditDebitBalanceView({
           </div>
         </div>
 
-        {/* BALANCE & TRANSFERS SECTION (Period-reactive) */}
+        {/* BALANCE & TRANSFERS SECTION (Maintained Separately Per Account) */}
         <div
           className={`rounded-2xl bg-zinc-950/90 border border-zinc-800 p-4 sm:p-5 flex flex-col ${
             mobileSection === 'balance' ? 'block' : 'hidden lg:flex'
@@ -276,19 +419,25 @@ export function CreditDebitBalanceView({
           <div className="flex items-center justify-between mb-3">
             <div className="flex items-center gap-2">
               <div className="p-2 rounded-xl bg-zinc-800 text-zinc-200">
-                <Scale className="w-4 h-4" />
+                {activeRow ? <Wallet className="w-4 h-4" /> : <Scale className="w-4 h-4" />}
               </div>
               <div>
                 <div className="text-xs text-zinc-400">
-                  {periodBalances.isProjected ? `Projected Balance (${periodLabel})` : `Balance as of ${periodLabel}`}
+                  {activeRow
+                    ? `${activeRow.account.name} Balance (${periodLabel})`
+                    : periodBalances.isProjected
+                      ? `Projected Balances (${periodLabel})`
+                      : `Separated Balances (${periodLabel})`}
                 </div>
-                <div className="text-xl font-bold text-white">
-                  {formatCurrency(periodBalances.totalBalance, currency, privacyMode)}
+                <div className={`text-xl font-bold ${displayedBalanceTotal < 0 ? 'text-rose-400' : 'text-white'}`}>
+                  {activeRow
+                    ? formatCurrency(activeRow.account.balance, currency, privacyMode)
+                    : `${perAccountRows.length} Separate Accounts`}
                 </div>
               </div>
             </div>
             <button
-              onClick={() => onQuickAdd('transfer')}
+              onClick={() => onQuickAdd('transfer', quickAccId)}
               className="p-2 rounded-xl bg-zinc-900 hover:bg-zinc-800 text-zinc-200 border border-zinc-700"
               title="Transfer Between Accounts"
             >
@@ -296,56 +445,100 @@ export function CreditDebitBalanceView({
             </button>
           </div>
 
-          <div className="grid grid-cols-2 gap-2 mb-4">
-            <div className="p-2.5 rounded-xl bg-black border border-zinc-800">
-              <div className="text-[11px] text-zinc-400">Liquid Cash</div>
-              <div className="text-sm font-bold text-zinc-200">
-                {formatCurrency(periodBalances.liquidCash, currency, privacyMode)}
+          {activeRow ? (
+            <div className="grid grid-cols-2 gap-2 mb-4">
+              <div className="p-2.5 rounded-xl bg-black border border-zinc-800">
+                <div className="text-[11px] text-zinc-400">Account Credit</div>
+                <div className="text-sm font-bold text-emerald-400">
+                  +{formatCurrency(activeRow.metrics.totalCredit, currency, privacyMode)}
+                </div>
+              </div>
+              <div className="p-2.5 rounded-xl bg-black border border-zinc-800">
+                <div className="text-[11px] text-zinc-400">Account Debit</div>
+                <div className="text-sm font-bold text-rose-400">
+                  -{formatCurrency(activeRow.metrics.totalDebit, currency, privacyMode)}
+                </div>
+              </div>
+              <div className="p-2.5 rounded-xl bg-black border border-zinc-800">
+                <div className="text-[11px] text-zinc-400">Account Net ({periodLabel})</div>
+                <div
+                  className={`text-sm font-bold ${
+                    activeRow.metrics.netChange >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                  }`}
+                >
+                  {formatCurrency(activeRow.metrics.netChange, currency, privacyMode, { showSign: true })}
+                </div>
+              </div>
+              <div className="p-2.5 rounded-xl bg-black border border-zinc-800">
+                <div className="text-[11px] text-zinc-400">Safe Balance</div>
+                <div className="text-sm font-bold text-zinc-200">
+                  {formatCurrency(activeRow.safeBalance, currency, privacyMode)}
+                </div>
               </div>
             </div>
-            <div className="p-2.5 rounded-xl bg-black border border-zinc-800">
-              <div className="text-[11px] text-zinc-400">Safe-to-Spend</div>
-              <div className="text-sm font-bold text-emerald-300">
-                {formatCurrency(periodSafeToSpend, currency, privacyMode)}
+          ) : (
+            <div className="grid grid-cols-2 gap-2 mb-4">
+              <div className="p-2.5 rounded-xl bg-black border border-zinc-800">
+                <div className="text-[11px] text-zinc-400">Total Debits</div>
+                <div className="text-sm font-bold text-rose-400">
+                  -{formatCurrency(periodStats.debit, currency, privacyMode)}
+                </div>
+              </div>
+              <div className="p-2.5 rounded-xl bg-black border border-zinc-800">
+                <div className="text-[11px] text-zinc-400">Total Credits</div>
+                <div className="text-sm font-bold text-emerald-400">
+                  +{formatCurrency(periodStats.credit, currency, privacyMode)}
+                </div>
+              </div>
+              <div className="p-2.5 rounded-xl bg-black border border-zinc-800">
+                <div className="text-[11px] text-zinc-400">Upcoming Bills</div>
+                <div className="text-sm font-bold text-zinc-300">
+                  {formatCurrency(safe.upcomingBillsThisMonth, currency, privacyMode)}
+                </div>
+              </div>
+              <div className="p-2.5 rounded-xl bg-black border border-zinc-800">
+                <div className="text-[11px] text-zinc-400">Investments</div>
+                <div className="text-sm font-bold text-zinc-300">
+                  {formatCurrency(periodBalances.investments, currency, privacyMode)}
+                </div>
               </div>
             </div>
-            <div className="p-2.5 rounded-xl bg-black border border-zinc-800">
-              <div className="text-[11px] text-zinc-400">Period Net ({periodLabel})</div>
-              <div
-                className={`text-sm font-bold ${
-                  periodStats.netSavings >= 0 ? 'text-emerald-400' : 'text-rose-400'
-                }`}
-              >
-                {formatCurrency(periodStats.netSavings, currency, privacyMode, { showSign: true })}
-              </div>
-            </div>
-            <div className="p-2.5 rounded-xl bg-black border border-zinc-800">
-              <div className="text-[11px] text-zinc-400">Investments</div>
-              <div className="text-sm font-bold text-zinc-300">
-                {formatCurrency(periodBalances.investments, currency, privacyMode)}
-              </div>
-            </div>
-          </div>
+          )}
 
           <div className="text-xs font-semibold text-zinc-300 mb-2">
-            Account Balances ({periodLabel})
+            Separate Account Balances ({periodLabel})
           </div>
           <div className="space-y-2 mb-4">
-            {periodBalances.accounts.map((acc) => (
+            {perAccountRows.map(({ account, metrics }) => (
               <div
-                key={acc.id}
-                className="flex items-center justify-between px-3 py-2 rounded-xl bg-black/70 border border-zinc-800 text-xs"
+                key={account.id}
+                onClick={() => setSelectedAccountId(account.id)}
+                className={`px-3 py-2 rounded-xl border text-xs cursor-pointer transition ${
+                  activeRow?.account.id === account.id
+                    ? 'bg-zinc-900 border-zinc-400'
+                    : 'bg-black/70 border-zinc-800 hover:border-zinc-700'
+                }`}
               >
-                <span className="text-zinc-200 font-medium">{acc.name}</span>
-                <span className={`font-bold ${acc.balance < 0 ? 'text-rose-400' : 'text-white'}`}>
-                  {formatCurrency(acc.balance, currency, privacyMode)}
-                </span>
+                <div className="flex items-center justify-between">
+                  <span className="text-zinc-200 font-medium">{account.name}</span>
+                  <span className={`font-bold ${account.balance < 0 ? 'text-rose-400' : 'text-white'}`}>
+                    {formatCurrency(account.balance, currency, privacyMode)}
+                  </span>
+                </div>
+                <div className="flex justify-between text-[10px] text-zinc-400 mt-0.5">
+                  <span className="text-emerald-400">
+                    C: +{formatCurrency(metrics.totalCredit, currency, privacyMode, { compact: true })}
+                  </span>
+                  <span className="text-rose-400">
+                    D: -{formatCurrency(metrics.totalDebit, currency, privacyMode, { compact: true })}
+                  </span>
+                </div>
               </div>
             ))}
           </div>
 
           <div className="text-xs font-semibold text-zinc-300 mb-1.5">
-            Internal Transfers ({transfers.length})
+            {activeRow ? `Transfers (${activeRow.account.name})` : `Internal Transfers`} ({transfers.length})
           </div>
           <div className="space-y-1.5 max-h-36 overflow-y-auto">
             {transfers.map((tx) => (
