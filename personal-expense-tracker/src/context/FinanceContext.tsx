@@ -79,6 +79,7 @@ interface FinanceContextValue {
   updateAccount: (accountId: string, patch: Partial<Account>) => void;
   deleteAccount: (accountId: string) => void;
   setAccountOpeningBalance: (accountId: string, openingBalance: number) => void;
+  resetAccountLedger: (accountId: string, clearRecurring?: boolean) => void;
   reconcileAccount: (accountId: string, actualBalance: number) => void;
   addCategory: (cat: Omit<Category, 'id'>) => void;
   updateCategory: (id: string, patch: Partial<Category>) => void;
@@ -522,6 +523,28 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
     });
   };
 
+  const resetAccountLedger = (accountId: string, clearRecurring = false) => {
+    setState((prev) => ({
+      ...prev,
+      accounts: prev.accounts.map((a) =>
+        a.id === accountId
+          ? {
+              ...a,
+              balance: 0,
+              openingBalance: 0,
+              updatedAt: toISODate(new Date()),
+            }
+          : a
+      ),
+      transactions: prev.transactions.filter(
+        (t) => t.accountId !== accountId && t.toAccountId !== accountId
+      ),
+      recurring: clearRecurring
+        ? prev.recurring.filter((r) => r.accountId !== accountId)
+        : prev.recurring,
+    }));
+  };
+
   const reconcileAccount = (accountId: string, actualBalance: number) => {
     setState((prev) => {
       const acc = prev.accounts.find((a) => a.id === accountId);
@@ -915,6 +938,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
         updateAccount,
         deleteAccount,
         setAccountOpeningBalance,
+        resetAccountLedger,
         reconcileAccount,
         addCategory,
         updateCategory,

@@ -8,6 +8,7 @@ import {
   Landmark,
   Plus,
   RefreshCw,
+  RotateCcw,
   Smartphone,
   Trash2,
   TrendingUp,
@@ -35,7 +36,15 @@ function AccountIcon({ type }: { type: AccountType }) {
 }
 
 export function AccountsView({ onQuickAdd }: { onQuickAdd: (type: TransactionType) => void }) {
-  const { state, addAccount, updateAccount, deleteAccount, setAccountOpeningBalance, reconcileAccount } = useFinance();
+  const {
+    state,
+    addAccount,
+    updateAccount,
+    deleteAccount,
+    setAccountOpeningBalance,
+    resetAccountLedger,
+    reconcileAccount,
+  } = useFinance();
   const { currency, privacyMode } = state.settings;
   const balances = computeBalances(state.accounts);
 
@@ -51,6 +60,8 @@ export function AccountsView({ onQuickAdd }: { onQuickAdd: (type: TransactionTyp
   const [actualBal, setActualBal] = useState('');
   const [openingId, setOpeningId] = useState<string | null>(null);
   const [openingInput, setOpeningInput] = useState('');
+  const [confirmResetId, setConfirmResetId] = useState<string | null>(null);
+  const [resetClearRecurring, setResetClearRecurring] = useState(false);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -265,6 +276,7 @@ export function AccountsView({ onQuickAdd }: { onQuickAdd: (type: TransactionTyp
           ).length;
           const isReconciling = reconcileId === acc.id;
           const isEditingOpening = openingId === acc.id;
+          const isConfirmingReset = confirmResetId === acc.id;
           const isConfirmingDel = confirmDeleteId === acc.id;
           const isEditing = editingId === acc.id;
           const openingAmt = getAccountOpeningBalance(acc, state.transactions);
@@ -415,6 +427,42 @@ export function AccountsView({ onQuickAdd }: { onQuickAdd: (type: TransactionTyp
                       <Check className="w-4 h-4" />
                     </button>
                   </div>
+                ) : isConfirmingReset ? (
+                  <div className="space-y-2 bg-amber-950/40 border border-amber-500/30 rounded-xl p-2.5 text-xs">
+                    <div className="text-amber-200 font-medium">
+                      Reset {acc.name} entries &amp; balance to ₹0?
+                    </div>
+                    <label className="flex items-center gap-1.5 text-[11px] text-zinc-300 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={resetClearRecurring}
+                        onChange={(e) => setResetClearRecurring(e.target.checked)}
+                        className="accent-amber-400"
+                      />
+                      Also remove recurring rules on this account
+                    </label>
+                    <div className="flex justify-end gap-1.5">
+                      <button
+                        onClick={() => {
+                          setConfirmResetId(null);
+                          setResetClearRecurring(false);
+                        }}
+                        className="px-2.5 py-1 rounded-lg bg-zinc-900 text-zinc-300"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        onClick={() => {
+                          resetAccountLedger(acc.id, resetClearRecurring);
+                          setConfirmResetId(null);
+                          setResetClearRecurring(false);
+                        }}
+                        className="px-2.5 py-1 rounded-lg bg-amber-500 text-black font-bold"
+                      >
+                        Confirm Reset
+                      </button>
+                    </div>
+                  </div>
                 ) : isConfirmingDel ? (
                   <div className="flex items-center justify-between gap-2 bg-rose-950/50 border border-rose-500/30 rounded-xl px-2.5 py-1.5 text-xs">
                     <span className="text-rose-200">Delete account?</span>
@@ -463,10 +511,24 @@ export function AccountsView({ onQuickAdd }: { onQuickAdd: (type: TransactionTyp
                           setReconcileId(acc.id);
                           setActualBal(String(acc.balance));
                           setOpeningId(null);
+                          setConfirmResetId(null);
                         }}
                         className="flex items-center gap-1 text-zinc-200 hover:text-white font-medium"
                       >
                         <RefreshCw className="w-3.5 h-3.5" /> Reconcile
+                      </button>
+                      <button
+                        onClick={() => {
+                          setConfirmResetId(acc.id);
+                          setResetClearRecurring(false);
+                          setReconcileId(null);
+                          setOpeningId(null);
+                          setConfirmDeleteId(null);
+                        }}
+                        className="flex items-center gap-1 text-amber-300 hover:text-amber-200 font-medium"
+                        title="Reset this account ledger to ₹0"
+                      >
+                        <RotateCcw className="w-3.5 h-3.5" /> Reset
                       </button>
                       {state.accounts.length > 1 && (
                         <button

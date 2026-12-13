@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { ArrowDownLeft, ArrowLeftRight, ArrowUpRight, Check, Edit3, Plus, Scale, Trash2, Wallet, X } from 'lucide-react';
+import { ArrowDownLeft, ArrowLeftRight, ArrowUpRight, Check, Edit3, Plus, RotateCcw, Scale, Trash2, Wallet, X } from 'lucide-react';
 import { useFinance } from '../context/FinanceContext';
 import type { Transaction, TransactionType } from '../types/finance';
 import {
@@ -50,7 +50,7 @@ export function CreditDebitBalanceView({
   onQuickAdd: (type: TransactionType, accountId?: string) => void;
   onEditTx: (tx: Transaction) => void;
 }) {
-  const { state, deleteTransaction, setAccountOpeningBalance } = useFinance();
+  const { state, deleteTransaction, setAccountOpeningBalance, resetAccountLedger } = useFinance();
   const { currency, privacyMode } = state.settings;
   const currentKey = getCurrentMonthKey();
 
@@ -62,6 +62,7 @@ export function CreditDebitBalanceView({
   const [creditCategoryFilter, setCreditCategoryFilter] = useState<string>('ALL');
   const [editingOpening, setEditingOpening] = useState(false);
   const [openingInput, setOpeningInput] = useState('');
+  const [confirmResetAccount, setConfirmResetAccount] = useState(false);
   const [mobileSection, setMobileSection] = useState<'credit' | 'debit' | 'balance'>('credit');
 
   const activeAccount =
@@ -439,14 +440,53 @@ export function CreditDebitBalanceView({
                 </div>
               </div>
             </div>
-            <button
-              onClick={() => onQuickAdd('transfer', quickAccId)}
-              className="p-2 rounded-xl bg-zinc-900 hover:bg-zinc-800 text-zinc-200 border border-zinc-700"
-              title="Transfer Between Accounts"
-            >
-              <ArrowLeftRight className="w-4 h-4" />
-            </button>
+            <div className="flex items-center gap-1.5">
+              {activeRow && (
+                <button
+                  type="button"
+                  onClick={() => setConfirmResetAccount(!confirmResetAccount)}
+                  className="px-2.5 py-2 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/30 text-amber-200 text-xs font-semibold flex items-center gap-1"
+                  title="Reset this account's ledger to ₹0"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" /> Reset
+                </button>
+              )}
+              <button
+                onClick={() => onQuickAdd('transfer', quickAccId)}
+                className="p-2 rounded-xl bg-zinc-900 hover:bg-zinc-800 text-zinc-200 border border-zinc-700"
+                title="Transfer Between Accounts"
+              >
+                <ArrowLeftRight className="w-4 h-4" />
+              </button>
+            </div>
           </div>
+
+          {activeRow && confirmResetAccount && (
+            <div className="mb-3 p-2.5 rounded-xl bg-amber-950/40 border border-amber-500/35 flex items-center justify-between gap-2 text-xs">
+              <span className="text-amber-200">
+                Reset <strong>{activeRow.account.name}</strong> transactions &amp; balance to ₹0?
+              </span>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setConfirmResetAccount(false)}
+                  className="px-2.5 py-1 rounded-lg bg-zinc-900 text-zinc-300"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    resetAccountLedger(activeRow.account.id);
+                    setConfirmResetAccount(false);
+                  }}
+                  className="px-2.5 py-1 rounded-lg bg-amber-500 text-black font-bold"
+                >
+                  Confirm
+                </button>
+              </div>
+            </div>
+          )}
 
           {activeRow ? (
             <div className="space-y-2 mb-4">
