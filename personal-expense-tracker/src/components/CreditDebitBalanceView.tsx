@@ -63,6 +63,7 @@ export function CreditDebitBalanceView({
   const [editingOpening, setEditingOpening] = useState(false);
   const [openingInput, setOpeningInput] = useState('');
   const [confirmResetAccount, setConfirmResetAccount] = useState(false);
+  const [includeProjection, setIncludeProjection] = useState(false);
   const [mobileSection, setMobileSection] = useState<'credit' | 'debit' | 'balance'>('credit');
 
   const activeAccount =
@@ -86,7 +87,7 @@ export function CreditDebitBalanceView({
 
   const periodStats = computeMonthStats(state.transactions, filterPrefix);
   const periodEndDate = getPeriodEndDate(selectedYear, selectedMonth);
-  const periodBalances = computeBalancesAsOf(state, periodEndDate);
+  const periodBalances = computeBalancesAsOf(state, periodEndDate, includeProjection);
   const safe = computeSafeToSpend(state);
 
   const perAccountRows = periodBalances.accounts.map((acc) => {
@@ -184,6 +185,18 @@ export function CreditDebitBalanceView({
                 </option>
               ))}
             </select>
+          )}
+
+          {(selectedYear === 'ALL' || Number(selectedYear) > Number(currentKey.slice(0, 4))) && (
+            <label className="flex items-center gap-1.5 px-3 py-2 rounded-xl bg-zinc-950 border border-zinc-800 text-xs text-zinc-300 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={includeProjection}
+                onChange={(e) => setIncludeProjection(e.target.checked)}
+                className="accent-zinc-300"
+              />
+              Project Surplus
+            </label>
           )}
         </div>
       </div>

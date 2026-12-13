@@ -121,7 +121,8 @@ export function computeBalances(accounts: Account[]) {
  */
 export function computeBalancesAsOf(
   state: FinanceState,
-  asOfDate: string
+  asOfDate: string,
+  includeProjection = false
 ): {
   accounts: Account[];
   totalBalance: number;
@@ -173,7 +174,7 @@ export function computeBalancesAsOf(
     }
   }
 
-  if (monthsAhead > 0) {
+  if (includeProjection && monthsAhead > 0) {
     const runway = computeRunway(state);
     const primaryLiquid = clone.find((a) => a.isLiquid) || clone[0];
     if (primaryLiquid) {
@@ -182,7 +183,7 @@ export function computeBalancesAsOf(
   }
 
   const totals = computeBalances(clone);
-  return { accounts: clone, ...totals, isProjected: monthsAhead > 0 };
+  return { accounts: clone, ...totals, isProjected: includeProjection && monthsAhead > 0 };
 }
 
 export interface YearlyRunwayPoint {
@@ -205,7 +206,7 @@ export function computeYearlyRunwaySeries(
 
   return years.map((yr) => {
     const asOfDate = yr === currentYear ? toISODate(new Date()) : `${yr}-12-31`;
-    const snap = computeBalancesAsOf(state, asOfDate);
+    const snap = computeBalancesAsOf(state, asOfDate, true);
 
     // Calculate year-specific burn if that year has debit transactions, else use baseline burn
     const yrDebits = state.transactions.filter(
