@@ -52,11 +52,14 @@ export interface RecurringRule {
   id: string;
   title: string;
   merchant?: string;
-  type: 'credit' | 'debit';
+  type: TransactionType;
   amount: number;
   frequency: RecurringFrequency;
+  billingDay?: number; // Preferred day of month (1-31) for monthly/quarterly/yearly rules
   nextDueDate: string;
+  lastLoggedDate?: string;
   accountId: string;
+  toAccountId?: string;
   categoryId: string;
   active: boolean;
   autoLog: boolean;
