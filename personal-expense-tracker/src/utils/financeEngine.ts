@@ -7,7 +7,7 @@ import type {
   ScenarioConfig,
   Transaction,
 } from '../types/finance';
-import { addDaysISO, addMonthsISO, formatCurrency, formatMonthLabel, getCurrentMonthKey, toISODate } from './formatters';
+import { addDaysISO, formatCurrency, formatMonthLabel, getCurrentMonthKey, toISODate } from './formatters';
 
 export interface MonthlySummary {
   monthKey: string;
@@ -263,17 +263,70 @@ export function getMonthlyMultiplier(freq: RecurringFrequency): number {
   }
 }
 
-export function getNextDueDate(currentDate: string, freq: RecurringFrequency): string {
+export function clampDayInMonth(year: number, monthIndex0: number, targetDay: number): string {
+  const monthStart = new Date(year, monthIndex0, 1);
+  const y = monthStart.getFullYear();
+  const m0 = monthStart.getMonth();
+  const maxDay = new Date(y, m0 + 1, 0).getDate();
+  const clampedDay = Math.max(1, Math.min(Math.round(targetDay) || 1, maxDay));
+  return `${y}-${String(m0 + 1).padStart(2, '0')}-${String(clampedDay).padStart(2, '0')}`;
+}
+
+export function extractDayOfMonth(dateStr: string): number {
+  const part = Number((dateStr || '').split('-')[2]);
+  if (!Number.isFinite(part) || part < 1) return 1;
+  return Math.min(31, Math.round(part));
+}
+
+export function computeNextDueDateForDay(
+  billingDay: number,
+  referenceDate = toISODate(new Date())
+): string {
+  const [yStr, mStr] = referenceDate.split('-');
+  const y = Number(yStr) || new Date().getFullYear();
+  const m = Number(mStr) || new Date().getMonth() + 1;
+  const candidateThisMonth = clampDayInMonth(y, m - 1, billingDay);
+  if (candidateThisMonth >= referenceDate) {
+    return candidateThisMonth;
+  }
+  return clampDayInMonth(y, m, billingDay);
+}
+
+export function getNextDueDate(
+  currentDate: string,
+  freq: RecurringFrequency,
+  billingDay?: number
+): string {
+  const [yStr, mStr] = currentDate.split('-');
+  const y = Number(yStr) || new Date().getFullYear();
+  const m = Number(mStr) || new Date().getMonth() + 1;
+  const day = billingDay ?? extractDayOfMonth(currentDate);
+
   switch (freq) {
     case 'weekly':
       return addDaysISO(currentDate, 7);
     case 'monthly':
-      return addMonthsISO(currentDate, 1);
+      return clampDayInMonth(y, m - 1 + 1, day);
     case 'quarterly':
-      return addMonthsISO(currentDate, 3);
+      return clampDayInMonth(y, m - 1 + 3, day);
     case 'yearly':
-      return addMonthsISO(currentDate, 12);
+      return clampDayInMonth(y, m - 1 + 12, day);
   }
+}
+
+export function advanceRecurringPastDate(
+  currentDueDate: string,
+  freq: RecurringFrequency,
+  cutoffDate: string,
+  billingDay?: number
+): string {
+  let next = getNextDueDate(currentDueDate, freq, billingDay);
+  let guard = 0;
+  while (next <= cutoffDate && guard < 120) {
+    next = getNextDueDate(next, freq, billingDay);
+    guard += 1;
+  }
+  return next;
 }
 
 export function computeSafeToSpend(state: FinanceState): {
