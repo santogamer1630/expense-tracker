@@ -21,7 +21,11 @@ import {
   type AuthEnvStatus,
   type AuthUser,
 } from '../utils/authClient';
-import { computeAccountAllTimeDelta, getNextDueDate } from '../utils/financeEngine';
+import {
+  advanceRecurringPastDate,
+  computeAccountAllTimeDelta,
+  extractDayOfMonth,
+} from '../utils/financeEngine';
 import { generateId, toISODate } from '../utils/formatters';
 import {
   clearUserBrowserCache,
@@ -135,6 +139,84 @@ function applyTxToAccounts(
   });
 }
 
+function buildRecurringTransaction(rule: RecurringRule, dateIso: string): Transaction {
+  return {
+    id: generateId('tx'),
+    type: rule.type,
+    amount: rule.amount,
+    date: dateIso,
+    time: new Date().toTimeString().slice(0, 5),
+    title: rule.title,
+    merchant: rule.merchant || rule.title,
+    categoryId: rule.type === 'transfer' ? 'cat_transfer' : rule.categoryId,
+    accountId: rule.accountId,
+    toAccountId: rule.type === 'transfer' ? rule.toAccountId : undefined,
+    isRecurring: true,
+    recurringId: rule.id,
+    source: 'recurring',
+    status: 'completed',
+    createdAt: new Date().toISOString(),
+  };
+}
+
+function applyDueRecurringRules(
+  prev: FinanceState,
+  todayIso = toISODate(new Date())
+): { state: FinanceState; appliedCount: number } {
+  let accounts = prev.accounts;
+  const newTransactions: Transaction[] = [];
+  let appliedCount = 0;
+  let touchedRules = false;
+
+  const nextRecurring = prev.recurring.map((rule) => {
+    const day = rule.billingDay ?? extractDayOfMonth(rule.nextDueDate);
+    if (!rule.active || !rule.autoLog || !rule.nextDueDate || rule.nextDueDate > todayIso) {
+      return rule;
+    }
+
+    // Prevent duplicate logging if already logged today, but ensure due date stays ahead of today.
+    if (rule.lastLoggedDate === todayIso) {
+      touchedRules = true;
+      return {
+        ...rule,
+        billingDay: day,
+        nextDueDate: advanceRecurringPastDate(rule.nextDueDate, rule.frequency, todayIso, day),
+      };
+    }
+
+    if (rule.type === 'transfer' && (!rule.toAccountId || rule.toAccountId === rule.accountId)) {
+      return rule;
+    }
+
+    const tx = buildRecurringTransaction(rule, todayIso);
+    accounts = applyTxToAccounts(accounts, tx, false);
+    newTransactions.push(tx);
+    appliedCount += 1;
+    touchedRules = true;
+
+    return {
+      ...rule,
+      billingDay: day,
+      lastLoggedDate: todayIso,
+      nextDueDate: advanceRecurringPastDate(rule.nextDueDate, rule.frequency, todayIso, day),
+    };
+  });
+
+  if (appliedCount === 0 && !touchedRules) {
+    return { state: prev, appliedCount: 0 };
+  }
+
+  return {
+    appliedCount,
+    state: {
+      ...prev,
+      accounts,
+      transactions: [...newTransactions, ...prev.transactions],
+      recurring: nextRecurring,
+    },
+  };
+}
+
 function normalizeLoadedState(raw: FinanceState | null, user: AuthUser): FinanceState {
   const defaults = createEmptyState();
   const base = raw || defaults;
@@ -151,6 +233,10 @@ function normalizeLoadedState(raw: FinanceState | null, user: AuthUser): Finance
   return {
     ...base,
     categories: mergedCategories,
+    recurring: (Array.isArray(base.recurring) ? base.recurring : []).map((r) => ({
+      ...r,
+      billingDay: r.billingDay ?? extractDayOfMonth(r.nextDueDate),
+    })),
     wishlist: Array.isArray(base.wishlist) ? base.wishlist : [],
     settings: {
       ...(cleanSettings as unknown as FinanceState['settings']),
@@ -191,14 +277,18 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
     }
 
     const normalized = normalizeLoadedState(loaded, user);
-    lastSavedJsonRef.current = JSON.stringify(normalized);
-    persistBrowserSync(user.id, normalized);
-    setState(normalized);
+    const { state: withAutoRecurring, appliedCount } = applyDueRecurringRules(normalized);
+    lastSavedJsonRef.current = appliedCount > 0 ? JSON.stringify(normalized) : JSON.stringify(withAutoRecurring);
+    persistBrowserSync(user.id, withAutoRecurring);
+    setState(withAutoRecurring);
     setStorageMode(mode);
     hydratedForUserRef.current = user.id;
 
-    if (!loaded) {
-      const saved = await persistAuthenticatedState(user.id, normalized);
+    if (!loaded || appliedCount > 0) {
+      const saved = await persistAuthenticatedState(user.id, withAutoRecurring);
+      if (!saved.unauthorized) {
+        lastSavedJsonRef.current = JSON.stringify(withAutoRecurring);
+      }
       setStorageMode(saved.mode);
     }
   };
@@ -263,6 +353,10 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
         setAuthNotice('Your session has expired. Please sign in again.');
       } else {
         setAuthUser(me.user);
+        setState((prev) => {
+          const res = applyDueRecurringRules(prev, toISODate(new Date()));
+          return res.appliedCount > 0 ? res.state : prev;
+        });
       }
     }, 60 * 1000);
     return () => window.clearInterval(interval);
@@ -497,7 +591,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
         transactions: prev.transactions.filter(
           (t) => t.accountId !== accountId && t.toAccountId !== accountId
         ),
-        recurring: prev.recurring.filter((r) => r.accountId !== accountId),
+        recurring: prev.recurring.filter((r) => r.accountId !== accountId && r.toAccountId !== accountId),
       };
     });
   };
@@ -540,7 +634,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
         (t) => t.accountId !== accountId && t.toAccountId !== accountId
       ),
       recurring: clearRecurring
-        ? prev.recurring.filter((r) => r.accountId !== accountId)
+        ? prev.recurring.filter((r) => r.accountId !== accountId && r.toAccountId !== accountId)
         : prev.recurring,
     }));
   };
@@ -609,16 +703,35 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
   };
 
   const addRecurring = (rule: Omit<RecurringRule, 'id'>) => {
+    const billingDay = rule.billingDay ?? extractDayOfMonth(rule.nextDueDate);
     setState((prev) => ({
       ...prev,
-      recurring: [...prev.recurring, { ...rule, id: generateId('rec') }],
+      recurring: [
+        ...prev.recurring,
+        {
+          ...rule,
+          id: generateId('rec'),
+          billingDay,
+          categoryId: rule.type === 'transfer' ? 'cat_transfer' : rule.categoryId,
+          toAccountId: rule.type === 'transfer' ? rule.toAccountId : undefined,
+        },
+      ],
     }));
   };
 
   const updateRecurring = (id: string, patch: Partial<RecurringRule>) => {
     setState((prev) => ({
       ...prev,
-      recurring: prev.recurring.map((r) => (r.id === id ? { ...r, ...patch } : r)),
+      recurring: prev.recurring.map((r) => {
+        if (r.id !== id) return r;
+        const merged = { ...r, ...patch };
+        return {
+          ...merged,
+          billingDay: merged.billingDay ?? extractDayOfMonth(merged.nextDueDate),
+          categoryId: merged.type === 'transfer' ? 'cat_transfer' : merged.categoryId,
+          toAccountId: merged.type === 'transfer' ? merged.toAccountId : undefined,
+        };
+      }),
     }));
   };
 
@@ -630,31 +743,28 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
   };
 
   const executeRecurringNow = (id: string) => {
+    const todayIso = toISODate(new Date());
     setState((prev) => {
       const rule = prev.recurring.find((r) => r.id === id);
       if (!rule) return prev;
-      const tx: Transaction = {
-        id: generateId('tx'),
-        type: rule.type,
-        amount: rule.amount,
-        date: toISODate(new Date()),
-        time: new Date().toTimeString().slice(0, 5),
-        title: rule.title,
-        merchant: rule.merchant || rule.title,
-        categoryId: rule.categoryId,
-        accountId: rule.accountId,
-        isRecurring: true,
-        recurringId: rule.id,
-        source: 'recurring',
-        status: 'completed',
-        createdAt: new Date().toISOString(),
-      };
+      if (rule.type === 'transfer' && (!rule.toAccountId || rule.toAccountId === rule.accountId)) {
+        return prev;
+      }
+      const day = rule.billingDay ?? extractDayOfMonth(rule.nextDueDate);
+      const tx = buildRecurringTransaction(rule, todayIso);
       return {
         ...prev,
         accounts: applyTxToAccounts(prev.accounts, tx, false),
         transactions: [tx, ...prev.transactions],
         recurring: prev.recurring.map((r) =>
-          r.id === id ? { ...r, nextDueDate: getNextDueDate(r.nextDueDate, r.frequency) } : r
+          r.id === id
+            ? {
+                ...r,
+                billingDay: day,
+                lastLoggedDate: todayIso,
+                nextDueDate: advanceRecurringPastDate(r.nextDueDate, r.frequency, todayIso, day),
+              }
+            : r
         ),
       };
     });
